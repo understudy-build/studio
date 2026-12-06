@@ -141,9 +141,10 @@ fn compute_chassis_geo() -> ChassisGeo {
   let base_d = u.chassis_dims.y;
   let base_t = u.chassis_dims.z;
   let lid_t = u.chassis_dims.w;
-  let y_top = hinge_y - 0.0006;
-  let y_desk = y_top - base_t;
-  let z_back = hinge_z - lid_t * 0.75;
+  let y_top = hinge_y - 0.0005;
+  // Base sits 1.8mm above desk on low-profile feet for the signature floating shadow seam
+  let y_desk = y_top - base_t - 0.0018;
+  let z_back = hinge_z - lid_t * 0.85;
   let z_front = z_back + base_d;
   return ChassisGeo(
     hinge_y,
@@ -153,12 +154,126 @@ fn compute_chassis_geo() -> ChassisGeo {
     z_back,
     z_front,
     (z_back + z_front) * 0.5,
-    (y_top + y_desk) * 0.5,
+    y_top - base_t * 0.5,
   );
 }
 
-// Signed distance to the 3D laptop chassis (lid slab + hinge barrel + rounded base with finger scoop)
-// Returns vec2(dist, material_id): 1.0 = lid aluminium, 2.0 = base aluminium, 3.0 = dark hinge
+// Evaluate modern MacBook Pro 14/16-inch ANSI keyboard layout inside keyboard coordinates:
+// kx in [0, kb_w], kz in [0, kb_d]. Returns vec4(d_key, local_x, local_z, flags):
+// flags: 0 = regular key, 1 = Touch ID key (top-right circular ring)
+fn eval_keyboard_key(kx: f32, kz: f32, kb_w: f32, kb_d: f32) -> vec4<f32> {
+  // Modern Apple Silicon MacBook Pro uses 6 FULL-HEIGHT rows!
+  let row_h = kb_d / 6.0;
+  let row_idx = clamp(i32(floor(kz / row_h)), 0, 5);
+  let row_local_z = kz - f32(row_idx) * row_h;
+
+  // Total horizontal key units per row = 14.5u across kb_w (~18.2mm/u)
+  let unit = kb_w / 14.5;
+  let xu = kx / unit;
+
+  var k_start_u: f32 = 0.0;
+  var k_end_u: f32 = 1.0;
+  var z0: f32 = 0.0;
+  var z1: f32 = row_h;
+  var flag: f32 = 0.0;
+
+  if (row_idx == 0) {
+    // Full-height function row: Esc (1.5u), F1..F12 (12 x 1.0u), Touch ID (1.0u)
+    if (xu < 1.5) {
+      k_start_u = 0.0; k_end_u = 1.5;
+    } else if (xu >= 13.5) {
+      k_start_u = 13.5; k_end_u = 14.5; flag = 1.0;
+    } else {
+      let idx = floor(xu - 1.5);
+      k_start_u = 1.5 + idx; k_end_u = k_start_u + 1.0;
+    }
+  } else if (row_idx == 1) {
+    // Number row: 13 x 1.0u + Delete (1.5u)
+    if (xu >= 13.0) {
+      k_start_u = 13.0; k_end_u = 14.5;
+    } else {
+      let idx = floor(xu);
+      k_start_u = idx; k_end_u = idx + 1.0;
+    }
+  } else if (row_idx == 2) {
+    // QWERTY row: Tab (1.5u) + 13 x 1.0u
+    if (xu < 1.5) {
+      k_start_u = 0.0; k_end_u = 1.5;
+    } else {
+      let idx = floor(xu - 1.5);
+      k_start_u = 1.5 + idx; k_end_u = k_start_u + 1.0;
+    }
+  } else if (row_idx == 3) {
+    // ASDF row: Caps (1.75u) + 11 x 1.0u + Return (1.75u)
+    if (xu < 1.75) {
+      k_start_u = 0.0; k_end_u = 1.75;
+    } else if (xu >= 12.75) {
+      k_start_u = 12.75; k_end_u = 14.5;
+    } else {
+      let idx = floor(xu - 1.75);
+      k_start_u = 1.75 + idx; k_end_u = k_start_u + 1.0;
+    }
+  } else if (row_idx == 4) {
+    // ZXCV row: Shift (2.25u) + 10 x 1.0u + Shift (2.25u)
+    if (xu < 2.25) {
+      k_start_u = 0.0; k_end_u = 2.25;
+    } else if (xu >= 12.25) {
+      k_start_u = 12.25; k_end_u = 14.5;
+    } else {
+      let idx = floor(xu - 2.25);
+      k_start_u = 2.25 + idx; k_end_u = k_start_u + 1.0;
+    }
+  } else {
+    // Bottom modifier row: fn(1) ctrl(1) opt(1) cmd(1.25) space(5.0) cmd(1.25) opt(1) + inverted-T arrows(3)
+    if (xu < 3.0) {
+      let idx = floor(xu);
+      k_start_u = idx; k_end_u = idx + 1.0;
+    } else if (xu < 4.25) {
+      k_start_u = 3.0; k_end_u = 4.25;
+    } else if (xu < 9.25) {
+      k_start_u = 4.25; k_end_u = 9.25;
+    } else if (xu < 10.5) {
+      k_start_u = 9.25; k_end_u = 10.5;
+    } else if (xu < 11.5) {
+      k_start_u = 10.5; k_end_u = 11.5;
+    } else if (xu < 12.5) {
+      // Left arrow (half-height, bottom half)
+      k_start_u = 11.5; k_end_u = 12.5;
+      z0 = row_h * 0.5; z1 = row_h;
+    } else if (xu < 13.5) {
+      // Up / Down split half-height arrows
+      k_start_u = 12.5; k_end_u = 13.5;
+      if (row_local_z < row_h * 0.5) {
+        z0 = 0.0; z1 = row_h * 0.5;
+      } else {
+        z0 = row_h * 0.5; z1 = row_h;
+      }
+    } else {
+      // Right arrow (half-height, bottom half)
+      k_start_u = 13.5; k_end_u = 14.5;
+      z0 = row_h * 0.5; z1 = row_h;
+    }
+  }
+
+  let key_x0 = k_start_u * unit;
+  let key_w = (k_end_u - k_start_u) * unit;
+  let key_h = z1 - z0;
+  let gap = 0.0017;
+  let local_x = kx - key_x0 - key_w * 0.5;
+  let local_z = row_local_z - (z0 + key_h * 0.5);
+  let d_key = sd_round_rect_sym(
+    vec2<f32>(local_x, local_z),
+    vec2<f32>(max(key_w * 0.5 - gap * 0.5, 0.0015), max(key_h * 0.5 - gap * 0.5, 0.0015)),
+    0.0014,
+  );
+  return vec4<f32>(d_key, local_x, local_z, flag);
+}
+
+// Signed distance to the modern unibody MacBook Pro 3D chassis:
+// Sculpted flat-wall + tapered-underbelly base, CNC thumb notch, recessed black keyboard tray
+// with physically raised keycaps, side I/O port cutouts, 4 low-profile feet, dark clutch hinge, and thin lid slab.
+// Returns vec2(dist, material_id):
+//   1.0 = lid aluminium, 2.0 = base aluminium, 3.0 = dark clutch hinge, 4.0 = black keycap / tray, 5.0 = dark port cavity
 fn map_chassis(p: vec3<f32>, g: ChassisGeo) -> vec2<f32> {
   let tilt = u.cam_fwd.w;
   let ct = cos(tilt);
@@ -177,9 +292,9 @@ fn map_chassis(p: vec3<f32>, g: ChassisGeo) -> vec2<f32> {
     vec2<f32>(u.screen_dims.z * 0.5, u.screen_dims.w * 0.5),
     vec4<f32>(u.corners.z, u.corners.w, u.corners.z, u.corners.w),
   );
-  let lid_t = max(u.chassis_dims.w, 0.0045);
-  // Lid aluminium extends behind the glass plane (lz in [-lid_t, -0.0001])
-  let d_lid = sd_extruded(lid_d2, lid_t * 0.5, lz + lid_t * 0.5 + 0.00015, 0.0007);
+  let lid_t = max(u.chassis_dims.w, 0.0044);
+  // Crisp thin lid slab with tight 0.55mm bevel rim
+  let d_lid = sd_extruded(lid_d2, lid_t * 0.5, lz + lid_t * 0.5 + 0.00015, 0.00055);
 
   var res = vec2<f32>(d_lid, 1.0);
 
@@ -189,27 +304,93 @@ fn map_chassis(p: vec3<f32>, g: ChassisGeo) -> vec2<f32> {
     let base_t = u.chassis_dims.z;
     let base_r = u.chassis_extra.x;
 
+    // Signature modern MacBook Pro side profile:
+    // Crisp flat vertical upper wall (top 55%) + smooth inward-curved underbelly on lower 45%
+    let y_norm = clamp((g.y_top - p.y) / base_t, 0.0, 1.0);
+    let belly_curve = max(y_norm - 0.52, 0.0) / 0.48;
+    let under_inset = belly_curve * belly_curve * 0.0075;
+
     let base_d2 = sd_round_rect_sym(
       vec2<f32>(p.x, p.z - g.z_center),
-      vec2<f32>(base_w * 0.5, base_d * 0.5),
-      base_r,
+      vec2<f32>(base_w * 0.5 - under_inset, base_d * 0.5 - under_inset),
+      max(base_r - under_inset * 0.6, 0.004),
     );
-    var d_base = sd_extruded(base_d2, base_t * 0.5, p.y - g.y_center, 0.0018);
+    var d_base = sd_extruded(base_d2, base_t * 0.5, p.y - g.y_center, 0.00075);
 
-    // Subtle front-edge finger scoop centered on the front edge
-    let scoop_p = vec3<f32>(p.x, p.y - (g.y_top + 0.0010), p.z - (g.z_front + 0.0012));
-    let scoop_d2 = sd_round_rect_sym(scoop_p.xz, vec2<f32>(0.042, 0.0065), 0.0055);
-    let d_scoop = sd_extruded(scoop_d2, 0.0036, scoop_p.y, 0.0014);
+    // Precision CNC front thumb notch (88mm wide, 2.5mm deep curved pill lip)
+    let scoop_p = vec3<f32>(p.x, p.y - (g.y_top + 0.0004), p.z - (g.z_front + 0.0008));
+    let scoop_d2 = sd_round_rect_sym(scoop_p.xz, vec2<f32>(0.044, 0.0042), 0.0038);
+    let d_scoop = sd_extruded(scoop_d2, 0.0025, scoop_p.y, 0.0009);
     d_base = max(d_base, -d_scoop);
 
-    if (d_base < res.x) {
-      res = vec2<f32>(d_base, 2.0);
+    // Recessed keyboard well (1.2mm deep anodized black tray)
+    let kb_w = u.chassis_extra.y;
+    let kb_d = u.chassis_extra.z;
+    let kb_z0 = g.z_back + u.chassis_extra.w;
+    let kb_zc = kb_z0 + kb_d * 0.5;
+    let well_d2 = sd_round_rect_sym(
+      vec2<f32>(p.x, p.z - kb_zc),
+      vec2<f32>(kb_w * 0.5 + 0.0030, kb_d * 0.5 + 0.0030),
+      0.0055,
+    );
+    let d_well_cut = sd_extruded(well_d2, 0.0012, p.y - g.y_top, 0.0004);
+    d_base = max(d_base, -d_well_cut);
+
+    // Side I/O port cutouts on the flat vertical walls (HDMI, USB-C, SDXC on right; MagSafe, 2x USB-C, jack on left)
+    var hit_port = false;
+    let port_y = g.y_top - base_t * 0.42;
+    if (abs(p.y - port_y) < 0.0045 && abs(abs(p.x) - base_w * 0.5) < 0.0045) {
+      var d_port: f32 = 1.0;
+      if (p.x > 0.0) {
+        // Right side: HDMI (z_back+32mm), USB-C (z_back+54mm), SDXC slot (z_back+78mm)
+        let d_hdmi = sd_extruded(sd_round_rect_sym(vec2<f32>(p.z - (g.z_back + 0.032), p.y - port_y), vec2<f32>(0.0072, 0.0022), 0.0006), 0.003, p.x - base_w * 0.5, 0.0002);
+        let d_usbc = sd_extruded(sd_round_rect_sym(vec2<f32>(p.z - (g.z_back + 0.054), p.y - port_y), vec2<f32>(0.0044, 0.0014), 0.0012), 0.003, p.x - base_w * 0.5, 0.0002);
+        let d_sd = sd_extruded(sd_round_rect_sym(vec2<f32>(p.z - (g.z_back + 0.080), p.y - port_y), vec2<f32>(0.0125, 0.0013), 0.0006), 0.003, p.x - base_w * 0.5, 0.0002);
+        d_port = min(d_hdmi, min(d_usbc, d_sd));
+      } else {
+        // Left side: MagSafe 3 (z_back+28mm), 2x USB-C (z_back+48mm, 64mm), 3.5mm jack (z_back+82mm)
+        let d_mag = sd_extruded(sd_round_rect_sym(vec2<f32>(p.z - (g.z_back + 0.028), p.y - port_y), vec2<f32>(0.0075, 0.0018), 0.0015), 0.003, p.x + base_w * 0.5, 0.0002);
+        let d_u1 = sd_extruded(sd_round_rect_sym(vec2<f32>(p.z - (g.z_back + 0.048), p.y - port_y), vec2<f32>(0.0044, 0.0014), 0.0012), 0.003, p.x + base_w * 0.5, 0.0002);
+        let d_u2 = sd_extruded(sd_round_rect_sym(vec2<f32>(p.z - (g.z_back + 0.064), p.y - port_y), vec2<f32>(0.0044, 0.0014), 0.0012), 0.003, p.x + base_w * 0.5, 0.0002);
+        let d_jack = sd_extruded(length(vec2<f32>(p.z - (g.z_back + 0.082), p.y - port_y)) - 0.0018, 0.003, p.x + base_w * 0.5, 0.0002);
+        d_port = min(min(d_mag, d_u1), min(d_u2, d_jack));
+      }
+      if (-d_port > d_base - 0.0003) {
+        hit_port = true;
+      }
+      d_base = max(d_base, -d_port);
     }
 
-    // Dark recessed hinge barrel connecting lid bottom and base rear
-    let hp = vec3<f32>(p.x, p.y - (g.y_top + 0.0012), p.z - (g.hinge_z - 0.0008));
-    let h_d2 = sd_round_rect_sym(hp.xy, vec2<f32>(base_w * 0.34, 0.0022), 0.0014);
-    let d_hinge = sd_extruded(h_d2, 0.0040, hp.z, 0.0010);
+    if (d_base < res.x) {
+      res = vec2<f32>(d_base, select(2.0, 5.0, hit_port));
+    }
+
+    // 4 low-profile circular rubber feet underneath the tapered base
+    let foot_x = abs(p.x) - (base_w * 0.5 - 0.028);
+    let foot_z = abs(p.z - g.z_center) - (base_d * 0.5 - 0.026);
+    let d_feet = sd_extruded(length(vec2<f32>(foot_x, foot_z)) - 0.009, 0.0012, p.y - (g.y_desk + 0.0010), 0.0004);
+    if (d_feet < res.x) {
+      res = vec2<f32>(d_feet, 3.0);
+    }
+
+    // Physically raised 3D keycaps inside the recessed black keyboard well
+    if (well_d2 < 0.002 && p.y > g.y_top - 0.0025 && p.y < g.y_top + 0.0025) {
+      let kx = p.x + kb_w * 0.5;
+      let kz = p.z - kb_z0;
+      if (kx > 0.0 && kx < kb_w && kz > 0.0 && kz < kb_d) {
+        let key_info = eval_keyboard_key(kx, kz, kb_w, kb_d);
+        // Keycap rises 0.9mm from well floor up to deck height (y_top - 0.0001)
+        let d_cap = sd_extruded(key_info.x, 0.00055, p.y - (g.y_top - 0.00055), 0.00028);
+        if (d_cap < res.x) {
+          res = vec2<f32>(d_cap, 4.0);
+        }
+      }
+    }
+
+    // Dark recessed clutch hinge barrel spanning rear between lid and base
+    let hp = vec3<f32>(p.x, p.y - (g.y_top + 0.0014), p.z - (g.hinge_z - 0.0008));
+    let h_d2 = sd_round_rect_sym(hp.xy, vec2<f32>(base_w * 0.44, 0.0032), 0.0014);
+    let d_hinge = sd_extruded(h_d2, 0.0046, hp.z, 0.0009);
     if (d_hinge < res.x) {
       res = vec2<f32>(d_hinge, 3.0);
     }
@@ -219,100 +400,89 @@ fn map_chassis(p: vec3<f32>, g: ChassisGeo) -> vec2<f32> {
 }
 
 fn calc_chassis_normal(p: vec3<f32>, g: ChassisGeo) -> vec3<f32> {
-  let e = 0.00025;
+  let e = 0.00022;
   let nx = map_chassis(p + vec3<f32>(e, 0.0, 0.0), g).x - map_chassis(p - vec3<f32>(e, 0.0, 0.0), g).x;
   let ny = map_chassis(p + vec3<f32>(0.0, e, 0.0), g).x - map_chassis(p - vec3<f32>(0.0, e, 0.0), g).x;
   let nz = map_chassis(p + vec3<f32>(0.0, 0.0, e), g).x - map_chassis(p - vec3<f32>(0.0, 0.0, e), g).x;
   return normalize(vec3<f32>(nx, ny, nz));
 }
 
-// Shade top of laptop base: brushed aluminium deck + recessed 6-row keyboard + trackpad hairline
-fn shade_base_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, g: ChassisGeo) -> vec3<f32> {
+// Shade modern MacBook Pro unibody base: anodized aluminium deck, micro-perforated side speaker grilles,
+// all-black recessed keyboard well (both Silver & Space Black), raised matte keys with subtle Touch ID ring,
+// and Force Touch glass trackpad with CNC hairline.
+fn shade_base_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, mat_id: f32, g: ChassisGeo) -> vec3<f32> {
   let is_silver = u.env_params.w > 0.5;
-  var base_albedo = select(vec3<f32>(0.055, 0.057, 0.062), vec3<f32>(0.54, 0.55, 0.57), is_silver);
-  var roughness: f32 = 0.28;
-  var metallic: f32 = 0.86;
+  var base_albedo = select(vec3<f32>(0.058, 0.060, 0.066), vec3<f32>(0.58, 0.59, 0.61), is_silver);
+  var roughness: f32 = 0.25;
+  var metallic: f32 = 0.88;
+  var emissive = vec3<f32>(0.0);
   var surf_n = n;
 
-  // Apply keyboard & trackpad detail on the upward-facing top deck
-  if (n.y > 0.82 && p.y > g.y_top - 0.0025) {
-    let kb_w = u.chassis_extra.y;
-    let kb_d = u.chassis_extra.z;
-    let kb_z0 = g.z_back + u.chassis_extra.w;
-    let kb_zc = kb_z0 + kb_d * 0.5;
+  let kb_w = u.chassis_extra.y;
+  let kb_d = u.chassis_extra.z;
+  let kb_z0 = g.z_back + u.chassis_extra.w;
+  let kb_zc = kb_z0 + kb_d * 0.5;
 
+  // Raised 3D keycap material (mat_id == 4.0)
+  if (mat_id > 3.5 && mat_id < 4.5) {
+    let kx = p.x + kb_w * 0.5;
+    let kz = p.z - kb_z0;
+    let key_info = eval_keyboard_key(kx, kz, kb_w, kb_d);
+    let edge = smoothstep(-0.0014, 0.0, key_info.x);
+    base_albedo = mix(vec3<f32>(0.012, 0.012, 0.015), vec3<f32>(0.022, 0.024, 0.028), edge);
+    roughness = 0.62;
+    metallic = 0.04;
+
+    // Touch ID key (top-right): glossy anodized circular ring
+    if (key_info.w > 0.5 && n.y > 0.7) {
+      let r = length(key_info.yz);
+      let ring = 1.0 - smoothstep(0.0002, 0.00075, abs(r - 0.0052));
+      base_albedo = mix(base_albedo, vec3<f32>(0.09, 0.095, 0.11), ring * 0.7);
+      roughness = mix(roughness, 0.16, ring);
+      metallic = mix(metallic, 0.75, ring);
+    }
+  } else if (n.y > 0.75 && p.y > g.y_top - 0.0025) {
     let d_well = sd_round_rect_sym(
       vec2<f32>(p.x, p.z - kb_zc),
-      vec2<f32>(kb_w * 0.5 + 0.0025, kb_d * 0.5 + 0.0025),
-      0.0045,
+      vec2<f32>(kb_w * 0.5 + 0.0030, kb_d * 0.5 + 0.0030),
+      0.0055,
     );
 
-    if (d_well < 0.0) {
-      // Inside keyboard well: Space Black uses dark well; Silver uses slightly shadowed silver deck
-      base_albedo = select(vec3<f32>(0.012, 0.012, 0.014), vec3<f32>(0.36, 0.37, 0.39), is_silver);
-      roughness = 0.45;
-      metallic = select(0.25, 0.72, is_silver);
-
-      // 6 rows: row 0 = half-height function row (9.5mm), rows 1..5 = 5 full rows (~18.3mm pitch incl 1.8mm gap)
-      let kz = p.z - kb_z0;
+    if (d_well < 0.0004) {
+      // Modern MacBook Pro uses a matte JET-BLACK anodized keyboard well on BOTH Silver and Space Black!
+      base_albedo = vec3<f32>(0.007, 0.007, 0.009);
+      roughness = 0.52;
+      metallic = 0.22;
+      // Subtle warm-white keyboard backlight bleeding softly into the key gaps
       let kx = p.x + kb_w * 0.5;
-      if (kz > 0.0 && kz < kb_d && kx > 0.0 && kx < kb_w) {
-        let fn_h = 0.0105;
-        let full_pitch = (kb_d - fn_h) / 5.0;
-        var row_idx: i32 = 0;
-        var row_local_z: f32 = 0.0;
-        var row_h: f32 = fn_h;
-        if (kz < fn_h) {
-          row_idx = 0;
-          row_local_z = kz;
-          row_h = fn_h;
-        } else {
-          let rem = kz - fn_h;
-          row_idx = 1 + i32(floor(rem / full_pitch));
-          row_local_z = rem - f32(row_idx - 1) * full_pitch;
-          row_h = full_pitch;
-        }
-
-        // Column layout per row (14.5 units across 264mm -> ~18.2mm pitch with 1.8mm gap)
-        let col_pitch = kb_w / 14.5;
-        var key_x0: f32 = floor(kx / col_pitch) * col_pitch;
-        var key_w: f32 = col_pitch;
-
-        // Bottom row: wide spacebar in the center
-        if (row_idx == 5) {
-          let sp0 = col_pitch * 4.25;
-          let sp1 = col_pitch * 9.75;
-          if (kx >= sp0 && kx <= sp1) {
-            key_x0 = sp0;
-            key_w = sp1 - sp0;
-          }
-        } else if (row_idx == 0) {
-          let fn_pitch = kb_w / 14.0;
-          key_x0 = floor(kx / fn_pitch) * fn_pitch;
-          key_w = fn_pitch;
-        }
-
-        let gap = 0.0018;
-        let local_x = kx - key_x0 - key_w * 0.5;
-        let local_z = row_local_z - row_h * 0.5;
-        let d_key = sd_round_rect_sym(
-          vec2<f32>(local_x, local_z),
-          vec2<f32>(max(key_w * 0.5 - gap * 0.5, 0.002), max(row_h * 0.5 - gap * 0.5, 0.002)),
-          0.0014,
-        );
-        if (d_key < 0.0) {
-          // Matte black keycap with crisp subtle edge bevel highlight
-          let edge = smoothstep(-0.0016, 0.0, d_key);
-          base_albedo = mix(vec3<f32>(0.011, 0.011, 0.013), vec3<f32>(0.026, 0.028, 0.031), edge);
-          roughness = 0.64;
-          metallic = 0.03;
-          // Subtle keycap dish normal tilt near edges
-          let tilt_scale = edge * 0.14;
-          surf_n = normalize(vec3<f32>(sign(local_x) * tilt_scale, 1.0, sign(local_z) * tilt_scale));
-        }
+      let kz = p.z - kb_z0;
+      if (kx > 0.0 && kx < kb_w && kz > 0.0 && kz < kb_d) {
+        let key_info = eval_keyboard_key(kx, kz, kb_w, kb_d);
+        let gap_glow = smoothstep(0.0012, 0.0, abs(key_info.x));
+        emissive = vec3<f32>(0.032, 0.033, 0.036) * gap_glow;
       }
     } else {
-      // Trackpad: 135x82mm centered, 10mm from front edge, separated only by a recessed hairline
+      // Signature MacBook Pro micro-perforated acoustic speaker grilles flanking left and right of keyboard!
+      let spk_x_center = kb_w * 0.5 + 0.0135;
+      let d_spk = sd_round_rect_sym(
+        vec2<f32>(abs(p.x) - spk_x_center, p.z - kb_zc),
+        vec2<f32>(0.0078, kb_d * 0.49),
+        0.0022,
+      );
+      if (d_spk < 0.0) {
+        // Staggered hexagonal micro-dot acoustic perforation grid (1.1mm pitch)
+        let pitch = 0.00125;
+        let gy = p.z / pitch;
+        let row_parity = floor(gy) - 2.0 * floor(floor(gy) * 0.5);
+        let gx = p.x / pitch + row_parity * 0.5;
+        let cell = fract(vec2<f32>(gx, gy)) - vec2<f32>(0.5);
+        let dot_hole = 1.0 - smoothstep(0.18, 0.29, length(cell));
+        let grille_fade = smoothstep(0.0, -0.0012, d_spk);
+        base_albedo = mix(base_albedo, vec3<f32>(0.006, 0.006, 0.008), dot_hole * grille_fade * 0.92);
+        roughness = mix(roughness, 0.65, dot_hole * grille_fade);
+      }
+
+      // Force Touch glass trackpad: 135x82mm centered, 10mm from front edge
       let tp_w = u.trackpad_dims.x;
       let tp_d = u.trackpad_dims.y;
       let tp_zc = g.z_front - u.trackpad_dims.z - tp_d * 0.5;
@@ -321,21 +491,19 @@ fn shade_base_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, g: ChassisGeo) 
         vec2<f32>(tp_w * 0.5, tp_d * 0.5),
         0.0045,
       );
-      let hairline = 1.0 - smoothstep(0.0, 0.0007, abs(d_tp));
+      let hairline = 1.0 - smoothstep(0.0, 0.00055, abs(d_tp));
       if (d_tp < 0.0) {
-        // Glass trackpad is slightly smoother than anodized palm rest
-        roughness = 0.22;
-        base_albedo = base_albedo * 0.96;
+        roughness = 0.20;
+        base_albedo = base_albedo * 0.97;
       }
-      base_albedo = mix(base_albedo, vec3<f32>(0.006, 0.006, 0.008), hairline * 0.85);
+      base_albedo = mix(base_albedo, vec3<f32>(0.005, 0.005, 0.007), hairline * 0.85);
     }
 
-    // Subtle lid ambient occlusion shadow near the hinge
-    let hinge_ao = smoothstep(0.0, 0.045, p.z - g.z_back);
+    // Subtle lid ambient occlusion near rear hinge
+    let hinge_ao = smoothstep(0.0, 0.042, p.z - g.z_back);
     base_albedo = base_albedo * mix(0.68, 1.0, hinge_ao);
   }
 
-  // Anodized PBR shading from real 4K HDRI
   let v_dir = -rd;
   let r_dir = reflect(-v_dir, surf_n);
   let ndotv = clamp(dot(surf_n, v_dir), 0.0, 1.0);
@@ -343,12 +511,12 @@ fn shade_base_surface(p: vec3<f32>, n: vec3<f32>, rd: vec3<f32>, g: ChassisGeo) 
   let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndotv, 5.0);
 
   let diff_env = sample_hdri(surf_n, 7.5);
-  let spec_lod = mix(1.8, 6.2, roughness);
+  let spec_lod = mix(1.6, 6.2, roughness);
   let spec_env = sample_hdri(r_dir, spec_lod);
 
   let diffuse = base_albedo * (1.0 - metallic) * diff_env * 0.85;
   let specular = spec_env * fresnel * mix(1.0, 0.25, roughness);
-  return diffuse + specular;
+  return diffuse + specular + emissive;
 }
 
 fn shade_desk(p: vec3<f32>, rd: vec3<f32>, g: ChassisGeo) -> vec3<f32> {
@@ -377,9 +545,9 @@ fn shade_desk(p: vec3<f32>, rd: vec3<f32>, g: ChassisGeo) -> vec3<f32> {
       vec2<f32>(base_w * 0.5, base_d * 0.5),
       base_r,
     );
-    let tight_contact = smoothstep(-0.004, 0.016, d_foot);
-    let wide_ao = smoothstep(-0.015, 0.095, d_foot);
-    shadow = mix(0.14, 1.0, tight_contact) * mix(0.62, 1.0, wide_ao);
+    let tight_contact = smoothstep(-0.008, 0.018, d_foot);
+    let wide_ao = smoothstep(-0.018, 0.105, d_foot);
+    shadow = mix(0.08, 1.0, tight_contact) * mix(0.58, 1.0, wide_ao);
   }
 
   let col = (albedo * diff_env * 0.92 + spec_env * fresnel * 0.45) * shadow;
@@ -518,40 +686,46 @@ fn fs_main(in: VsOut) -> SceneOut {
       // Skip marching inside the lid if we already hit the front screen cleanly unless ray can hit the base first
       let t_max = min(box_hit.y, best_t);
       var t = box_hit.x;
-      for (var step: i32 = 0; step < 48; step = step + 1) {
+      for (var step: i32 = 0; step < 64; step = step + 1) {
         if (t >= t_max) {
           break;
         }
         let p = ro + rd * t;
         let m = map_chassis(p, g);
-        if (m.x < 0.00035) {
+        if (m.x < 0.00028) {
           // Do not let lid-back SDF overwrite exact analytical front glass plane
           if (hit_screen_front && m.y < 1.5 && abs(t - t_plane) < 0.006) {
             break;
           }
           let n = calc_chassis_normal(p, g);
           var col: vec3<f32>;
-          if (m.y > 2.5) {
-            // Matte dark hinge
-            col = vec3<f32>(0.008, 0.008, 0.010) + sample_hdri(reflect(rd, n), 5.5) * 0.04;
+          if (m.y > 4.5) {
+            // Recessed I/O port interior (deep anodized dark metal)
+            col = vec3<f32>(0.004, 0.004, 0.005) + sample_hdri(reflect(rd, n), 5.0) * 0.015;
+          } else if (m.y > 3.5) {
+            // Physically raised 3D matte black keycap
+            col = shade_base_surface(p, n, rd, m.y, g);
+          } else if (m.y > 2.5) {
+            // Matte dark clutch hinge / rubber feet
+            col = vec3<f32>(0.008, 0.008, 0.010) + sample_hdri(reflect(rd, n), 5.5) * 0.03;
           } else if (m.y > 1.5) {
-            // Laptop base + keyboard + trackpad
-            col = shade_base_surface(p, n, rd, g);
+            // Laptop unibody base + speaker grilles + keyboard tray + trackpad
+            col = shade_base_surface(p, n, rd, m.y, g);
           } else {
             // Lid aluminium back & bevel rim
             let is_silver = u.env_params.w > 0.5;
-            let lid_albedo = select(vec3<f32>(0.055, 0.057, 0.062), vec3<f32>(0.54, 0.55, 0.57), is_silver);
+            let lid_albedo = select(vec3<f32>(0.058, 0.060, 0.066), vec3<f32>(0.58, 0.59, 0.61), is_silver);
             let r_dir = reflect(rd, n);
             let ndotv = clamp(dot(n, -rd), 0.0, 1.0);
             let fres = lid_albedo + (vec3<f32>(1.0) - lid_albedo) * pow(1.0 - ndotv, 5.0);
-            col = sample_hdri(r_dir, 3.2) * fres * 0.88 + lid_albedo * sample_hdri(n, 7.5) * 0.14;
+            col = sample_hdri(r_dir, 3.0) * fres * 0.90 + lid_albedo * sample_hdri(n, 7.5) * 0.14;
           }
           best_t = t;
           best_col = col;
           best_depth = dot(p - ro, u.cam_fwd.xyz);
           break;
         }
-        t = t + max(m.x, 0.0008);
+        t = t + max(m.x * 0.88, 0.00045);
       }
     }
   }
