@@ -336,29 +336,27 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
     let luma_path = tmp_dir.join("luma.txt");
     let diff_path = tmp_dir.join("diff.txt");
 
+    // Decode once and split into parallel signalstats + tblend difference streams
+    let filter_graph = format!(
+        "[0:v]scale=320:-1,split=2[a][b];\
+         [a]signalstats,metadata=print:file={}[o1];\
+         [b]tblend=all_mode=difference,signalstats,metadata=print:file={}[o2]",
+        luma_path.display(),
+        diff_path.display()
+    );
     run_ffmpeg(&[
         "-y",
         "-i",
         &video_path.to_string_lossy(),
-        "-vf",
-        &format!(
-            "scale=320:-1,signalstats,metadata=print:file={}",
-            luma_path.display()
-        ),
+        "-filter_complex",
+        &filter_graph,
+        "-map",
+        "[o1]",
         "-f",
         "null",
         "-",
-    ])?;
-
-    run_ffmpeg(&[
-        "-y",
-        "-i",
-        &video_path.to_string_lossy(),
-        "-vf",
-        &format!(
-            "scale=320:-1,tblend=all_mode=difference,signalstats,metadata=print:file={}",
-            diff_path.display()
-        ),
+        "-map",
+        "[o2]",
         "-f",
         "null",
         "-",

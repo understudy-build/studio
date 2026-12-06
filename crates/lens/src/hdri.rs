@@ -21,8 +21,18 @@ pub enum HdriError {
 pub struct HdriImage {
     pub width: u32,
     pub height: u32,
+    /// Mip LOD offset (`log2(source_width / width)`) subtracted when sampling pre-downsampled HDRIs.
+    pub lod_bias: f32,
     /// Packed IEEE-754 binary16 RGBA pixels ready for `wgpu::TextureFormat::Rgba16Float`.
     pub rgba16f: Vec<u16>,
+}
+
+fn rgbe_exp_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    for (e, slot) in lut.iter_mut().enumerate().skip(1) {
+        *slot = 2.0_f32.powi(e as i32 - 136);
+    }
+    lut
 }
 
 impl HdriImage {
@@ -32,6 +42,16 @@ impl HdriImage {
             source,
         })?;
         Self::from_rgbe_bytes(&bytes)
+    }
+
+    /// Loads an `.hdr` file and box-downsamples by a power-of-two factor so width `<= max_width`,
+    /// recording the exact `lod_bias` so mipmapped HDRI reflections match full resolution.
+    pub fn load_max_width(path: &Path, max_width: u32) -> Result<Self, HdriError> {
+        let bytes = fs::read(path).map_err(|source| HdriError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_rgbe_bytes_max_width(&bytes, max_width)
     }
 
     /// Generates a calm neutral studio fallback environment (for unit tests without downloading 25MB).
@@ -51,12 +71,19 @@ impl HdriImage {
         Self {
             width,
             height,
+            lod_bias: 0.0,
             rgba16f,
         }
     }
 
     /// Pure-Rust Radiance RGBE (`.hdr`) decoder supporting both RLE and uncompressed scanlines.
     pub fn from_rgbe_bytes(bytes: &[u8]) -> Result<Self, HdriError> {
+        Self::from_rgbe_bytes_max_width(bytes, u32::MAX)
+    }
+
+    /// Decodes Radiance RGBE bytes and optionally box-downsamples by a power-of-two factor when
+    /// `width > max_width` (recording `lod_bias = log2(factor)`).
+    pub fn from_rgbe_bytes_max_width(bytes: &[u8], max_width: u32) -> Result<Self, HdriError> {
         let mut pos = 0usize;
         let read_line = |pos: &mut usize| -> Result<String, HdriError> {
             let start = *pos;
@@ -95,11 +122,25 @@ impl HdriImage {
             .parse()
             .map_err(|_| HdriError::InvalidHeader(dim_line.clone()))?;
 
+        let mut scale = 1u32;
+        while width / scale > max_width
+            && (width / scale).is_multiple_of(2)
+            && (height / scale).is_multiple_of(2)
+        {
+            scale *= 2;
+        }
+
         let w = width as usize;
         let h = height as usize;
-        let mut rgba16f = vec![0u16; w * h * 4];
-        let mut scanline = vec![0u8; w * 4];
+        let s = scale as usize;
+        let out_w = w / s;
+        let out_h = h / s;
+        let mut rgba16f = vec![0u16; out_w * out_h * 4];
+        let mut channels = [vec![0u8; w], vec![0u8; w], vec![0u8; w], vec![0u8; w]];
+        let mut accum = if s > 1 { vec![0.0f32; out_w * 3] } else { Vec::new() };
+        let exp_lut = rgbe_exp_lut();
         let one_f16 = f32_to_f16(1.0);
+        let inv_area = 1.0 / (s * s) as f32;
 
         for y in 0..h {
             if pos + 4 > bytes.len() {
@@ -113,7 +154,7 @@ impl HdriImage {
 
             if b0 == 2 && b1 == 2 && rle_width == w {
                 pos += 4;
-                for c in 0..4 {
+                for ch in &mut channels {
                     let mut x = 0usize;
                     while x < w {
                         if pos >= bytes.len() {
@@ -128,20 +169,16 @@ impl HdriImage {
                             }
                             let val = bytes[pos];
                             pos += 1;
-                            for _ in 0..count {
-                                scanline[x * 4 + c] = val;
-                                x += 1;
-                            }
+                            ch[x..x + count].fill(val);
+                            x += count;
                         } else {
                             let count = code;
                             if pos + count > bytes.len() || x + count > w {
                                 return Err(HdriError::Truncated);
                             }
-                            for _ in 0..count {
-                                scanline[x * 4 + c] = bytes[pos];
-                                pos += 1;
-                                x += 1;
-                            }
+                            ch[x..x + count].copy_from_slice(&bytes[pos..pos + count]);
+                            pos += count;
+                            x += count;
                         }
                     }
                 }
@@ -150,27 +187,69 @@ impl HdriImage {
                 if pos + len > bytes.len() {
                     return Err(HdriError::Truncated);
                 }
-                scanline.copy_from_slice(&bytes[pos..pos + len]);
+                let src = &bytes[pos..pos + len];
+                for x in 0..w {
+                    let i = x * 4;
+                    channels[0][x] = src[i];
+                    channels[1][x] = src[i + 1];
+                    channels[2][x] = src[i + 2];
+                    channels[3][x] = src[i + 3];
+                }
                 pos += len;
             }
 
-            let row_off = y * w * 4;
-            for x in 0..w {
-                let i = x * 4;
-                let e = scanline[i + 3];
-                if e > 0 {
-                    let scale = 2.0_f32.powi(e as i32 - 136);
-                    rgba16f[row_off + i] = f32_to_f16(scanline[i] as f32 * scale);
-                    rgba16f[row_off + i + 1] = f32_to_f16(scanline[i + 1] as f32 * scale);
-                    rgba16f[row_off + i + 2] = f32_to_f16(scanline[i + 2] as f32 * scale);
+            let [rc, gc, bc, ec] = &channels;
+            if s == 1 {
+                let row_off = y * w * 4;
+                for x in 0..w {
+                    let e = ec[x] as usize;
+                    let dst = row_off + x * 4;
+                    if e > 0 {
+                        let sc = exp_lut[e];
+                        rgba16f[dst] = f32_to_f16(rc[x] as f32 * sc);
+                        rgba16f[dst + 1] = f32_to_f16(gc[x] as f32 * sc);
+                        rgba16f[dst + 2] = f32_to_f16(bc[x] as f32 * sc);
+                    }
+                    rgba16f[dst + 3] = one_f16;
                 }
-                rgba16f[row_off + i + 3] = one_f16;
+            } else {
+                for ox in 0..out_w {
+                    let mut sr = 0.0f32;
+                    let mut sg = 0.0f32;
+                    let mut sb = 0.0f32;
+                    let x0 = ox * s;
+                    for dx in 0..s {
+                        let x = x0 + dx;
+                        let sc = exp_lut[ec[x] as usize];
+                        sr += rc[x] as f32 * sc;
+                        sg += gc[x] as f32 * sc;
+                        sb += bc[x] as f32 * sc;
+                    }
+                    let a = ox * 3;
+                    accum[a] += sr;
+                    accum[a + 1] += sg;
+                    accum[a + 2] += sb;
+                }
+                if (y + 1) % s == 0 {
+                    let oy = y / s;
+                    let row_off = oy * out_w * 4;
+                    for ox in 0..out_w {
+                        let a = ox * 3;
+                        let dst = row_off + ox * 4;
+                        rgba16f[dst] = f32_to_f16(accum[a] * inv_area);
+                        rgba16f[dst + 1] = f32_to_f16(accum[a + 1] * inv_area);
+                        rgba16f[dst + 2] = f32_to_f16(accum[a + 2] * inv_area);
+                        rgba16f[dst + 3] = one_f16;
+                    }
+                    accum.fill(0.0);
+                }
             }
         }
 
         Ok(Self {
-            width,
-            height,
+            width: out_w as u32,
+            height: out_h as u32,
+            lod_bias: (scale as f32).log2(),
             rgba16f,
         })
     }
@@ -213,6 +292,24 @@ mod tests {
         data.extend_from_slice(&[0, 0, 0, 0]);
         let hdr = HdriImage::from_rgbe_bytes(&data).unwrap();
         assert_eq!((hdr.width, hdr.height), (2, 1));
+        assert_eq!(hdr.lod_bias, 0.0);
+        assert_eq!(hdr.rgba16f[0], f32_to_f16(1.0));
+        assert_eq!(hdr.rgba16f[4], 0);
+    }
+
+    #[test]
+    fn downsamples_power_of_two_with_exact_lod_bias() {
+        let mut data = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
+        // 4x2 image: left 2x2 is 1.0, right 2x2 is 0.0
+        for _ in 0..2 {
+            data.extend_from_slice(&[128, 128, 128, 129]);
+            data.extend_from_slice(&[128, 128, 128, 129]);
+            data.extend_from_slice(&[0, 0, 0, 0]);
+            data.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let hdr = HdriImage::from_rgbe_bytes_max_width(&data, 2).unwrap();
+        assert_eq!((hdr.width, hdr.height), (2, 1));
+        assert!((hdr.lod_bias - 1.0).abs() < 1e-6);
         assert_eq!(hdr.rgba16f[0], f32_to_f16(1.0));
         assert_eq!(hdr.rgba16f[4], 0);
     }

@@ -12,7 +12,9 @@ use understudy_build_chrome::{
     render_browser_chrome, render_device_frame, stitch_slices,
 };
 use understudy_build_device::{ChassisFinish, DeviceError, DeviceId, FrameSvgOptions};
-use understudy_build_lens::{HdriError, HdriImage, LensConfig, LensEngine, LensError, write_rgb24};
+use understudy_build_lens::{
+    GpuContext, HdriError, HdriImage, LensConfig, LensEngine, LensError, YuvFormat, write_rgb24,
+};
 use understudy_build_optics::{
     EasingKind, HandheldSpec, OpticsError, ParamCurve, PhotoRecipe, PhotoRecipeOptions, ShotList,
     ShotSpec, ThemeMode, Timeline,
@@ -104,6 +106,8 @@ enum CliEncoder {
 #[derive(Clone, Copy, ValueEnum)]
 enum CliPreset {
     Ultrafast,
+    Superfast,
+    Veryfast,
     Fast,
     Medium,
     Slow,
@@ -113,6 +117,8 @@ impl CliPreset {
     fn as_str(self) -> &'static str {
         match self {
             Self::Ultrafast => "ultrafast",
+            Self::Superfast => "superfast",
+            Self::Veryfast => "veryfast",
             Self::Fast => "fast",
             Self::Medium => "medium",
             Self::Slow => "slow",
@@ -750,53 +756,83 @@ fn resolve_asset_path(
 }
 
 fn build_engine(tl: &Timeline, assets: EngineAssets<'_>) -> Result<LensEngine, CliError> {
-    let page_image = image::open(assets.page_path)?.to_rgba8();
-    let hdri = match assets.hdri_path {
-        Some(p) => HdriImage::load(p)?,
-        None => HdriImage::synthetic_studio(256, 128),
-    };
-    let desk_image = match assets.desk_path {
-        Some(p) => Some(image::open(p)?.to_rgba8()),
-        None => None,
-    };
     let spec = tl.spec();
-    let chrome_image = if spec.include_chrome && tl.device().browser_chrome_pt.is_some() {
-        let chrome_theme = match spec.theme {
-            ThemeMode::Dark => ChromeTheme::Dark,
-            ThemeMode::Light => ChromeTheme::Light,
-        };
-        Some(render_browser_chrome(&BrowserChromeSpec {
-            domain: spec
-                .domain
-                .clone()
-                .unwrap_or_else(|| "understudy.build".to_string()),
-            theme: chrome_theme,
-            ..Default::default()
-        })?)
-    } else {
-        None
+    let need_chrome = spec.include_chrome && tl.device().browser_chrome_pt.is_some();
+    let domain = spec
+        .domain
+        .clone()
+        .unwrap_or_else(|| "understudy.build".to_string());
+    let chrome_theme = match spec.theme {
+        ThemeMode::Dark => ChromeTheme::Dark,
+        ThemeMode::Light => ChromeTheme::Light,
     };
 
-    Ok(LensEngine::new(LensConfig {
-        device: tl.device(),
-        page_image,
-        chrome_image,
-        desk_image,
-        hdri,
-        width: assets.dims.0,
-        height: assets.dims.1,
-        page_height_pt: spec.page_height_pt,
-        include_chrome: spec.include_chrome,
-        render_chassis: assets.render_chassis,
-        finish: assets.finish,
-        theme: spec.theme,
-        lid_tilt_rad: tl.lid_tilt_rad(),
-        hdri_rot_rad: spec.hdri_rot_rad,
-        hdri_exposure: spec.hdri_exposure,
-        glare: spec.glare,
-        screen_brightness: spec.screen_brightness,
-        grain_strength: 0.026,
-    })?)
+    // Decode page PNG, HDRI (pre-downsampled to <=1024px wide with exact LOD bias), desk texture,
+    // browser chrome SVG, and headless wgpu context concurrently across CPU cores.
+    let (gpu, page_image, hdri, desk_image, chrome_image) = std::thread::scope(|s| {
+        let page_h = s.spawn(|| -> Result<RgbaImage, CliError> {
+            Ok(image::open(assets.page_path)?.to_rgba8())
+        });
+        let hdri_h = s.spawn(|| -> Result<HdriImage, CliError> {
+            Ok(match assets.hdri_path {
+                Some(p) => HdriImage::load_max_width(p, 1024)?,
+                None => HdriImage::synthetic_studio(256, 128),
+            })
+        });
+        let aux_h = s.spawn(|| -> Result<(Option<RgbaImage>, Option<RgbaImage>), CliError> {
+            let desk = match assets.desk_path {
+                Some(p) => Some(image::open(p)?.to_rgba8()),
+                None => None,
+            };
+            let chrome = if need_chrome {
+                Some(render_browser_chrome(&BrowserChromeSpec {
+                    domain,
+                    theme: chrome_theme,
+                    ..Default::default()
+                })?)
+            } else {
+                None
+            };
+            Ok((desk, chrome))
+        });
+
+        let gpu = GpuContext::new();
+        let page = page_h
+            .join()
+            .map_err(|_| CliError::Usage("page decode thread panicked".to_string()))?;
+        let hdri = hdri_h
+            .join()
+            .map_err(|_| CliError::Usage("hdri decode thread panicked".to_string()))?;
+        let (desk, chrome) = aux_h
+            .join()
+            .map_err(|_| CliError::Usage("asset decode thread panicked".to_string()))??;
+
+        Ok::<_, CliError>((gpu?, page?, hdri?, desk, chrome))
+    })?;
+
+    Ok(LensEngine::new_with_gpu(
+        gpu,
+        LensConfig {
+            device: tl.device(),
+            page_image,
+            chrome_image,
+            desk_image,
+            hdri,
+            width: assets.dims.0,
+            height: assets.dims.1,
+            page_height_pt: spec.page_height_pt,
+            include_chrome: spec.include_chrome,
+            render_chassis: assets.render_chassis,
+            finish: assets.finish,
+            theme: spec.theme,
+            lid_tilt_rad: tl.lid_tilt_rad(),
+            hdri_rot_rad: spec.hdri_rot_rad,
+            hdri_exposure: spec.hdri_exposure,
+            glare: spec.glare,
+            screen_brightness: spec.screen_brightness,
+            grain_strength: 0.026,
+        },
+    )?)
 }
 
 fn cmd_preview(
@@ -940,21 +976,21 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     let dims = (tl.spec().width, tl.spec().height);
     let render_chassis = args.desk_tex.is_some()
         || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
-    let mut engine = build_engine(
-        &tl,
-        EngineAssets {
-            page_path: &page_path,
-            hdri_path: hdri_path.as_deref(),
-            desk_path: args.desk_tex.as_deref(),
-            dims,
-            render_chassis,
-            finish: ChassisFinish::SpaceBlack,
-        },
-    )?;
     let total = tl.total_frames();
-    let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
 
     if args.raw {
+        let mut engine = build_engine(
+            &tl,
+            EngineAssets {
+                page_path: &page_path,
+                hdri_path: hdri_path.as_deref(),
+                desk_path: args.desk_tex.as_deref(),
+                dims,
+                render_chassis,
+                finish: ChassisFinish::SpaceBlack,
+            },
+        )?;
+        let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
         let stdout = io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
         for f in 0..total {
@@ -973,18 +1009,25 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         fs::create_dir_all(parent)?;
     }
 
+    // Spawn ffmpeg concurrently with asset decode + GPU init so VideoToolbox/x264 session setup
+    // overlaps with PNG/HDRI decoding and shader upload.
+    let can_pack_yuv = dims.0 >= 32 && dims.1 >= 32 && dims.0.is_multiple_of(8) && dims.1.is_multiple_of(2);
     let size_arg = format!("{}x{}", dims.0, dims.1);
     let fps_arg = tl.spec().fps.to_string();
     let crf_arg = args.crf.to_string();
     let vt_q = if args.crf <= 16 { "78" } else { "65" };
+    let yuv_fmt = match args.encoder {
+        CliEncoder::Videotoolbox => YuvFormat::Nv12,
+        CliEncoder::X264 => YuvFormat::Planar420,
+    };
 
     let mut ff_args = vec![
         "-y",
         "-f",
         "rawvideo",
         "-pix_fmt",
-        if engine.can_pack_yuv420() {
-            "yuv420p"
+        if can_pack_yuv {
+            yuv_fmt.ffmpeg_pix_fmt()
         } else {
             "rgb24"
         },
@@ -993,7 +1036,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         "-r",
         &fps_arg,
     ];
-    if engine.can_pack_yuv420() {
+    if can_pack_yuv {
         ff_args.extend_from_slice(&[
             "-color_range",
             "tv",
@@ -1051,12 +1094,31 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         .stderr(Stdio::inherit())
         .spawn()?;
 
-    if engine.can_pack_yuv420() {
+    let mut engine = match build_engine(
+        &tl,
+        EngineAssets {
+            page_path: &page_path,
+            hdri_path: hdri_path.as_deref(),
+            desk_path: args.desk_tex.as_deref(),
+            dims,
+            render_chassis,
+            finish: ChassisFinish::SpaceBlack,
+        },
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            let _ = ff.kill();
+            let _ = ff.wait();
+            return Err(err);
+        }
+    };
+
+    if engine.can_pack_yuv() && can_pack_yuv {
         let stdin = ff.stdin.take().expect("piped stdin");
         let frame_len = (dims.0 * dims.1 * 3 / 2) as usize;
-        let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
-        for _ in 0..4 {
+        let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+        for _ in 0..6 {
             let _ = tx_free.send(vec![0u8; frame_len]);
         }
         let writer_handle = std::thread::spawn(move || -> io::Result<()> {
@@ -1071,7 +1133,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         let cameras: Vec<_> = (0..total)
             .map(|f| tl.frame(f))
             .collect::<Result<Vec<_>, _>>()?;
-        engine.render_stream_yuv420(cameras, |f, yuv_bytes| {
+        engine.render_stream_yuv(cameras, yuv_fmt, |f, yuv_bytes| {
             let mut buf = rx_free
                 .recv()
                 .map_err(|e| LensError::Readback(format!("writer closed early: {e}")))?;
@@ -1094,6 +1156,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
             .join()
             .map_err(|_| CliError::Usage("writer thread panicked".to_string()))??;
     } else {
+        let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
         let stdin = ff.stdin.take().expect("piped stdin");
         let mut writer = BufWriter::new(stdin);
         for f in 0..total {
