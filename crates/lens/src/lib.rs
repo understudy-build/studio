@@ -1,7 +1,9 @@
 pub mod hdri;
 mod shaders;
 
+use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
 use image::RgbaImage;
@@ -58,6 +60,26 @@ struct FinishUniforms {
     res: [f32; 2],
     frame_seed: f32,
     grain_strength: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PackParams {
+    width: u32,
+    height: u32,
+    u_word_offset: u32,
+    v_word_offset: u32,
+}
+
+const RING_SLOTS: usize = 3;
+
+struct YuvPacker {
+    pack_y_pipeline: wgpu::ComputePipeline,
+    pack_uv_pipeline: wgpu::ComputePipeline,
+    pack_bg: wgpu::BindGroup,
+    gpu_buf: wgpu::Buffer,
+    staging_ring: [wgpu::Buffer; RING_SLOTS],
+    frame_bytes: u64,
 }
 
 pub struct LensConfig {
@@ -117,6 +139,7 @@ pub struct LensEngine {
 
     scene_col_tex: wgpu::Texture,
     scene_col_mip_views: Vec<wgpu::TextureView>,
+    scene_col_mip_bgs: Vec<wgpu::BindGroup>,
     scene_depth_view: wgpu::TextureView,
     dof_view: wgpu::TextureView,
     final_tex: wgpu::Texture,
@@ -124,6 +147,7 @@ pub struct LensEngine {
 
     staging_buf: wgpu::Buffer,
     padded_bytes_per_row: u32,
+    yuv_packer: Option<YuvPacker>,
 }
 
 impl LensEngine {
@@ -275,10 +299,10 @@ impl LensEngine {
             "desk-tex",
         );
 
-        // Render targets
+        // Render targets: cap scene_col mip chain at 6 levels (max DoF/halation sample LOD is 4.6)
         let w = config.width;
         let h = config.height;
-        let scene_mips = mip_count(w, h);
+        let scene_mips = mip_count(w, h).min(6);
         let scene_col_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("scene-col"),
             size: wgpu::Extent3d {
@@ -300,6 +324,26 @@ impl LensEngine {
                     base_mip_level: level,
                     mip_level_count: Some(1),
                     ..Default::default()
+                })
+            })
+            .collect();
+        let scene_col_mip_bgs: Vec<wgpu::BindGroup> = (1..scene_col_mip_views.len())
+            .map(|level| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &mip_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(
+                                &scene_col_mip_views[level - 1],
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&lin_sampler),
+                        },
+                    ],
                 })
             })
             .collect();
@@ -350,7 +394,9 @@ impl LensEngine {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -571,6 +617,12 @@ impl LensEngine {
             mapped_at_creation: false,
         });
 
+        let yuv_packer = if w.is_multiple_of(8) && h.is_multiple_of(2) {
+            Some(build_yuv_packer(&device, &queue, &final_view, w, h))
+        } else {
+            None
+        };
+
         Ok(Self {
             device,
             queue,
@@ -603,12 +655,14 @@ impl LensEngine {
             finish_bg,
             scene_col_tex,
             scene_col_mip_views,
+            scene_col_mip_bgs,
             scene_depth_view,
             dof_view,
             final_tex,
             final_view,
             staging_buf,
             padded_bytes_per_row,
+            yuv_packer,
         })
     }
 
@@ -616,8 +670,11 @@ impl LensEngine {
         (self.width, self.height)
     }
 
-    /// Renders one frame on the GPU and returns packed `width * height * 4` RGBA8 bytes.
-    pub fn render_rgba(&mut self, cam: &CameraState) -> Result<Vec<u8>, LensError> {
+    pub fn can_pack_yuv420(&self) -> bool {
+        self.yuv_packer.is_some()
+    }
+
+    fn write_frame_uniforms(&self, cam: &CameraState) {
         let screen = self.spec.screen_m();
         let lid = self.spec.case_m();
         let bezel = self.spec.bezel_m();
@@ -701,13 +758,9 @@ impl LensEngine {
             .write_buffer(&self.dof_ubuf, 0, bytemuck::bytes_of(&dof_u));
         self.queue
             .write_buffer(&self.finish_ubuf, 0, bytemuck::bytes_of(&finish_u));
+    }
 
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("lens-frame-enc"),
-            });
-
+    fn encode_render_passes(&self, enc: &mut wgpu::CommandEncoder) {
         // Pass 1: Scene -> (scene_col[0], scene_depth)
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -747,17 +800,30 @@ impl LensEngine {
             rp.draw(0..3, 0..1);
         }
 
-        // Generate mip chain for scene_col so DoF gather is dot-free at any radius
-        generate_mipmaps_with_views(
-            &self.device,
-            &mut enc,
-            &self.mip_rgba16f_pipeline,
-            &self.mip_bgl,
-            &self.lin_sampler,
-            &self.scene_col_mip_views,
-        );
+        // Cached mipmap chain for scene_col (zero per-frame bind-group allocations)
+        for (idx, bg) in self.scene_col_mip_bgs.iter().enumerate() {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mip-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene_col_mip_views[idx + 1],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(&self.mip_rgba16f_pipeline);
+            rp.set_bind_group(0, bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
 
-        // Pass 2: Optical DoF + Dark-UI halation
+        // Pass 2: Adaptive Optical DoF + Dark-UI halation
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dof-pass"),
@@ -802,6 +868,18 @@ impl LensEngine {
             rp.set_bind_group(0, &self.finish_bg, &[]);
             rp.draw(0..3, 0..1);
         }
+    }
+
+    /// Renders one frame on the GPU and returns packed `width * height * 4` RGBA8 bytes.
+    pub fn render_rgba(&mut self, cam: &CameraState) -> Result<Vec<u8>, LensError> {
+        self.write_frame_uniforms(cam);
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lens-frame-enc"),
+            });
+        self.encode_render_passes(&mut enc);
 
         // Copy final_tex -> staging_buf
         enc.copy_texture_to_buffer(
@@ -828,7 +906,7 @@ impl LensEngine {
 
         let sub = self.queue.submit([enc.finish()]);
         let slice = self.staging_buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
@@ -856,7 +934,120 @@ impl LensEngine {
         self.staging_buf.unmap();
         let _ = &self.scene_col_tex;
         let _ = &self.mip_rgba8_pipeline;
+        let _ = &self.mip_bgl;
+        let _ = &self.lin_sampler;
         Ok(out)
+    }
+
+    /// Pipelined 3-buffered GPU render outputting packed BT.709 TV-range YUV420p frames directly
+    /// (`width * height * 3 / 2` contiguous bytes per frame, zero CPU color conversion or unpadding).
+    pub fn render_stream_yuv420<I, F>(&mut self, cameras: I, mut on_frame: F) -> Result<(), LensError>
+    where
+        I: IntoIterator<Item = CameraState>,
+        F: FnMut(u32, &[u8]) -> Result<(), LensError>,
+    {
+        let packer = self.yuv_packer.as_ref().ok_or_else(|| {
+            LensError::Readback(format!(
+                "YUV420p GPU packing requires width%8==0 and height%2==0 (got {}x{})",
+                self.width, self.height
+            ))
+        })?;
+        let frame_bytes = packer.frame_bytes;
+        let w = self.width;
+        let h = self.height;
+
+        struct InFlight {
+            slot: usize,
+            frame_index: u32,
+            sub: Option<wgpu::SubmissionIndex>,
+            rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+        }
+        let mut in_flight: VecDeque<InFlight> = VecDeque::with_capacity(RING_SLOTS);
+        let mut next_slot = 0usize;
+
+        for cam in cameras {
+            if in_flight.len() == RING_SLOTS {
+                let item = in_flight.pop_front().expect("ring full");
+                let _ = self.device.poll(wgpu::PollType::Wait {
+                    submission_index: item.sub,
+                    timeout: None,
+                });
+                item.rx
+                    .recv()
+                    .map_err(|e| LensError::Readback(e.to_string()))?
+                    .map_err(|e| LensError::Readback(e.to_string()))?;
+                let staging = &self.yuv_packer.as_ref().unwrap().staging_ring[item.slot];
+                {
+                    let mapped = staging
+                        .slice(..)
+                        .get_mapped_range()
+                        .map_err(|e| LensError::Readback(e.to_string()))?;
+                    on_frame(item.frame_index, &mapped)?;
+                }
+                staging.unmap();
+            }
+
+            let slot = next_slot;
+            next_slot = (next_slot + 1) % RING_SLOTS;
+
+            self.write_frame_uniforms(&cam);
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("lens-yuv-enc"),
+                });
+            self.encode_render_passes(&mut enc);
+
+            let pkr = self.yuv_packer.as_ref().unwrap();
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pack-yuv420-pass"),
+                    timestamp_writes: None,
+                });
+                cp.set_bind_group(0, &pkr.pack_bg, &[]);
+                cp.set_pipeline(&pkr.pack_y_pipeline);
+                cp.dispatch_workgroups((w / 4).div_ceil(16), h.div_ceil(16), 1);
+                cp.set_pipeline(&pkr.pack_uv_pipeline);
+                cp.dispatch_workgroups((w / 8).div_ceil(16), (h / 2).div_ceil(16), 1);
+            }
+            enc.copy_buffer_to_buffer(&pkr.gpu_buf, 0, &pkr.staging_ring[slot], 0, frame_bytes);
+
+            let sub = self.queue.submit([enc.finish()]);
+            let (tx, rx) = mpsc::channel();
+            pkr.staging_ring[slot]
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+            in_flight.push_back(InFlight {
+                slot,
+                frame_index: cam.frame_index,
+                sub,
+                rx,
+            });
+        }
+
+        while let Some(item) = in_flight.pop_front() {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: item.sub,
+                timeout: None,
+            });
+            item.rx
+                .recv()
+                .map_err(|e| LensError::Readback(e.to_string()))?
+                .map_err(|e| LensError::Readback(e.to_string()))?;
+            let staging = &self.yuv_packer.as_ref().unwrap().staging_ring[item.slot];
+            {
+                let mapped = staging
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| LensError::Readback(e.to_string()))?;
+                on_frame(item.frame_index, &mapped)?;
+            }
+            staging.unmap();
+        }
+
+        Ok(())
     }
 
     pub fn render_image(&mut self, cam: &CameraState) -> Result<RgbaImage, LensError> {
@@ -875,6 +1066,140 @@ pub fn write_rgb24(rgba: &[u8], scratch: &mut Vec<u8>, writer: &mut impl Write) 
         scratch.push(px[2]);
     }
     writer.write_all(scratch)
+}
+
+fn build_yuv_packer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    final_view: &wgpu::TextureView,
+    w: u32,
+    h: u32,
+) -> YuvPacker {
+    let y_bytes = (w * h) as u64;
+    let uv_bytes = ((w / 2) * (h / 2)) as u64;
+    let frame_bytes = y_bytes + uv_bytes * 2;
+    let params = PackParams {
+        width: w,
+        height: h,
+        u_word_offset: (y_bytes / 4) as u32,
+        v_word_offset: ((y_bytes + uv_bytes) / 4) as u32,
+    };
+    let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pack-yuv-ubuf"),
+        size: std::mem::size_of::<PackParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&params));
+
+    let gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pack-yuv-gpu"),
+        size: frame_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let staging_ring = std::array::from_fn(|i| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(if i == 0 {
+                "pack-yuv-stage-0"
+            } else if i == 1 {
+                "pack-yuv-stage-1"
+            } else {
+                "pack-yuv-stage-2"
+            }),
+            size: frame_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    });
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pack-yuv420-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(shaders::PACK_YUV420_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("pack-yuv-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("pack-yuv-pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pack_y_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("pack-y"),
+        layout: Some(&pl),
+        module: &shader,
+        entry_point: Some("pack_y"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+    let pack_uv_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("pack-uv"),
+        layout: Some(&pl),
+        module: &shader,
+        entry_point: Some("pack_uv"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+    let pack_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pack-yuv-bg"),
+        layout: &bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(final_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: gpu_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    YuvPacker {
+        pack_y_pipeline,
+        pack_uv_pipeline,
+        pack_bg,
+        gpu_buf,
+        staging_ring,
+        frame_bytes,
+    }
 }
 
 fn synthetic_walnut_desk(width: u32, height: u32) -> RgbaImage {
@@ -1267,5 +1592,95 @@ mod tests {
         // Confirm non-black image rendered across laptop/desk/backdrop
         let sum: u64 = img.pixels().map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
         assert!(sum > 100_000, "expected non-trivial 3D render");
+    }
+
+    #[test]
+    fn streams_bt709_yuv420p_frames_with_valid_planes() {
+        let page = RgbaImage::from_pixel(256, 256, image::Rgba([140, 140, 140, 255]));
+        let tl = Timeline::build(ShotList {
+            device: DeviceId::MacbookPro14,
+            width: 320,
+            height: 180,
+            fps: 30,
+            vfov_deg: 36.0,
+            lid_tilt_deg: None,
+            page_height_pt: 893.0,
+            include_chrome: false,
+            domain: None,
+            theme: ThemeMode::Dark,
+            hdri_rot_rad: 3.65,
+            hdri_exposure: 0.65,
+            glare: 0.0,
+            screen_brightness: 0.94,
+            handheld: HandheldSpec {
+                enabled: false,
+                ..Default::default()
+            },
+            page_image: None,
+            hdri_path: None,
+            shots: vec![ShotSpec {
+                name: "yuv".to_string(),
+                move_label: "Still".to_string(),
+                duration_sec: 0.2,
+                aim_u: ParamCurve::Const(0.0),
+                aim_v: ParamCurve::Const(0.0),
+                focus_u: ParamCurve::Const(0.0),
+                focus_v: ParamCurve::Const(0.0),
+                yaw_deg: ParamCurve::Const(0.0),
+                pitch_deg: None,
+                dist_scale: ParamCurve::Const(0.9),
+                dist_in_screen_heights: None,
+                f_number: ParamCurve::Const(2.8),
+                scroll_pt: ParamCurve::Const(0.0),
+                roll_deg: ParamCurve::Const(0.0),
+                easing: EasingKind::Linear,
+                rack_window: None,
+                align_top: false,
+                clamp_to_screen: true,
+            }],
+        })
+        .unwrap();
+
+        let mut engine = LensEngine::new(LensConfig {
+            device: tl.device(),
+            page_image: page,
+            chrome_image: None,
+            desk_image: None,
+            hdri: HdriImage::synthetic_studio(64, 32),
+            width: 320,
+            height: 180,
+            page_height_pt: 893.0,
+            include_chrome: false,
+            render_chassis: false,
+            finish: ChassisFinish::SpaceBlack,
+            theme: ThemeMode::Dark,
+            lid_tilt_rad: tl.lid_tilt_rad(),
+            hdri_rot_rad: 3.65,
+            hdri_exposure: 0.65,
+            glare: 0.0,
+            screen_brightness: 0.94,
+            grain_strength: 0.0,
+        })
+        .expect("gpu init");
+
+        assert!(engine.can_pack_yuv420());
+        let expected_len = 320 * 180 * 3 / 2;
+        let cams: Vec<_> = (0..tl.total_frames()).map(|i| tl.frame(i).unwrap()).collect();
+        let mut count = 0u32;
+        engine
+            .render_stream_yuv420(cams, |idx, bytes| {
+                assert_eq!(idx, count);
+                assert_eq!(bytes.len(), expected_len);
+                let y_mid = bytes[90 * 320 + 160];
+                let u_mid = bytes[320 * 180 + 45 * 160 + 80];
+                let v_mid = bytes[320 * 180 + 160 * 90 + 45 * 160 + 80];
+                assert!((16..=235).contains(&y_mid), "Y out of TV range: {y_mid}");
+                assert!((118..=138).contains(&u_mid), "neutral grey U drifted: {u_mid}");
+                assert!((118..=138).contains(&v_mid), "neutral grey V drifted: {v_mid}");
+                count += 1;
+                Ok(())
+            })
+            .expect("yuv stream");
+        assert_eq!(count, tl.total_frames());
     }
 }

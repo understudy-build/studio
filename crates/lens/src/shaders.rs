@@ -773,7 +773,6 @@ struct DofUniforms {
 @group(0) @binding(3) var lin_samp: sampler;
 
 const GOLDEN_ANGLE: f32 = 2.39996323;
-const SAMPLES: i32 = 64;
 
 fn compute_coc(s2: f32) -> f32 {
   let s1 = max(u.focus_dist, u.focal_len + 0.015);
@@ -791,28 +790,49 @@ fn hash12(p: vec2<f32>) -> f32 {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let center_col = textureSampleLevel(color_tex, lin_samp, in.uv, 0.0).rgb;
-  let pix = vec2<i32>(clamp(in.pos.xy, vec2<f32>(0.0), u.res - vec2<f32>(1.0)));
+  let max_pix = vec2<i32>(u.res) - vec2<i32>(1);
+  let pix = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max_pix);
   let center_depth = textureLoad(depth_tex, pix, 0).r;
   let center_coc = compute_coc(center_depth);
 
-  let texel = vec2<f32>(1.0) / u.res;
-  var acc = center_col;
-  var w_sum: f32 = 1.0;
+  // Quick 4-tap neighbor depth check so sharp pixels adjacent to blurred foreground still bleed cleanly,
+  // while pixels deep inside the sharp focus band skip the gather loop completely.
+  var max_near_coc = center_coc;
+  if (center_coc < 1.0) {
+    let d_l = textureLoad(depth_tex, clamp(pix + vec2<i32>(-6, 0), vec2<i32>(0), max_pix), 0).r;
+    let d_r = textureLoad(depth_tex, clamp(pix + vec2<i32>( 6, 0), vec2<i32>(0), max_pix), 0).r;
+    let d_u = textureLoad(depth_tex, clamp(pix + vec2<i32>( 0,-6), vec2<i32>(0), max_pix), 0).r;
+    let d_d = textureLoad(depth_tex, clamp(pix + vec2<i32>( 0, 6), vec2<i32>(0), max_pix), 0).r;
+    if (d_l < center_depth - 0.002) { max_near_coc = max(max_near_coc, compute_coc(d_l)); }
+    if (d_r < center_depth - 0.002) { max_near_coc = max(max_near_coc, compute_coc(d_r)); }
+    if (d_u < center_depth - 0.002) { max_near_coc = max(max_near_coc, compute_coc(d_u)); }
+    if (d_d < center_depth - 0.002) { max_near_coc = max(max_near_coc, compute_coc(d_d)); }
+  }
 
-  let gather_radius = max(center_coc, 1.2);
-  if (gather_radius > 0.4) {
-    let r_step = gather_radius / sqrt(f32(SAMPLES));
+  var dof_col = center_col;
+  if (max_near_coc > 0.55) {
+    let sample_count: i32 = select(
+      select(16, 32, max_near_coc >= 4.0),
+      48,
+      max_near_coc >= 14.0,
+    );
+    let texel = vec2<f32>(1.0) / u.res;
+    var acc = center_col;
+    var w_sum: f32 = 1.0;
+
+    let gather_radius = max_near_coc;
+    let r_step = gather_radius / sqrt(f32(sample_count));
     let rot_jitter = hash12(in.pos.xy + vec2<f32>(u.frame_seed * 3.17, 7.13)) * 6.2831853;
     let base_lod = max(0.0, log2(max(r_step * 1.15, 1.0)));
 
-    for (var i: i32 = 1; i <= SAMPLES; i = i + 1) {
+    for (var i: i32 = 1; i <= sample_count; i = i + 1) {
       let fi = f32(i) - 0.5;
       let theta = fi * GOLDEN_ANGLE + rot_jitter;
       let r = sqrt(fi) * r_step;
       let offset = vec2<f32>(cos(theta), sin(theta)) * r * texel;
       let uv = clamp(in.uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
 
-      let s_pix = vec2<i32>(clamp(uv * u.res, vec2<f32>(0.0), u.res - vec2<f32>(1.0)));
+      let s_pix = clamp(vec2<i32>(uv * u.res), vec2<i32>(0), max_pix);
       let s_depth = textureLoad(depth_tex, s_pix, 0).r;
       let s_coc = compute_coc(s_depth);
       let sample_lod = min(base_lod + 0.65, max(0.0, log2(max(s_coc * 0.52, 1.0))));
@@ -825,9 +845,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       acc = acc + s_col * w;
       w_sum = w_sum + w;
     }
+    dof_col = acc / w_sum;
   }
-
-  var dof_col = acc / w_sum;
 
   if (u.halation > 0.001) {
     let halo = textureSampleLevel(color_tex, lin_samp, in.uv, 3.2).rgb * 0.55
@@ -836,6 +855,77 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
 
   return vec4<f32>(dof_col, 1.0);
+}
+"#;
+
+pub const PACK_YUV420_WGSL: &str = r#"
+struct PackParams {
+  width: u32,
+  height: u32,
+  u_word_offset: u32,
+  v_word_offset: u32,
+};
+
+@group(0) @binding(0) var<uniform> p: PackParams;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> out_words: array<u32>;
+
+fn luma_bt709_tv(rgb: vec3<f32>) -> u32 {
+  let y = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+  return u32(clamp(round(16.0 + 219.0 * y), 16.0, 235.0));
+}
+
+fn cb_bt709_tv(rgb: vec3<f32>) -> u32 {
+  let y = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+  let cb = (rgb.b - y) / 1.8556;
+  return u32(clamp(round(128.0 + 224.0 * cb), 16.0, 240.0));
+}
+
+fn cr_bt709_tv(rgb: vec3<f32>) -> u32 {
+  let y = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+  let cr = (rgb.r - y) / 1.5748;
+  return u32(clamp(round(128.0 + 224.0 * cr), 16.0, 240.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn pack_y(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w4 = p.width / 4u;
+  if (gid.x >= w4 || gid.y >= p.height) {
+    return;
+  }
+  let x0 = i32(gid.x * 4u);
+  let y = i32(gid.y);
+  let y0 = luma_bt709_tv(textureLoad(src_tex, vec2<i32>(x0,     y), 0).rgb);
+  let y1 = luma_bt709_tv(textureLoad(src_tex, vec2<i32>(x0 + 1, y), 0).rgb);
+  let y2 = luma_bt709_tv(textureLoad(src_tex, vec2<i32>(x0 + 2, y), 0).rgb);
+  let y3 = luma_bt709_tv(textureLoad(src_tex, vec2<i32>(x0 + 3, y), 0).rgb);
+  out_words[gid.y * w4 + gid.x] = y0 | (y1 << 8u) | (y2 << 16u) | (y3 << 24u);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn pack_uv(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let w8 = p.width / 8u;
+  let h2 = p.height / 2u;
+  if (gid.x >= w8 || gid.y >= h2) {
+    return;
+  }
+  let y0 = i32(gid.y * 2u);
+  var u_pack: u32 = 0u;
+  var v_pack: u32 = 0u;
+  for (var k: u32 = 0u; k < 4u; k = k + 1u) {
+    let x0 = i32(gid.x * 8u + k * 2u);
+    let c00 = textureLoad(src_tex, vec2<i32>(x0,     y0    ), 0).rgb;
+    let c10 = textureLoad(src_tex, vec2<i32>(x0 + 1, y0    ), 0).rgb;
+    let c01 = textureLoad(src_tex, vec2<i32>(x0,     y0 + 1), 0).rgb;
+    let c11 = textureLoad(src_tex, vec2<i32>(x0 + 1, y0 + 1), 0).rgb;
+    let avg = (c00 + c10 + c01 + c11) * 0.25;
+    let shift = k * 8u;
+    u_pack = u_pack | (cb_bt709_tv(avg) << shift);
+    v_pack = v_pack | (cr_bt709_tv(avg) << shift);
+  }
+  let idx = gid.y * w8 + gid.x;
+  out_words[p.u_word_offset + idx] = u_pack;
+  out_words[p.v_word_offset + idx] = v_pack;
 }
 "#;
 

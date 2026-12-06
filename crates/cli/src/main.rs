@@ -983,16 +983,37 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "rgb24",
+        if engine.can_pack_yuv420() {
+            "yuv420p"
+        } else {
+            "rgb24"
+        },
         "-s",
         &size_arg,
         "-r",
         &fps_arg,
-        "-i",
-        "-",
-        "-vf",
-        "scale=in_range=full:out_range=tv,format=yuv420p",
     ];
+    if engine.can_pack_yuv420() {
+        ff_args.extend_from_slice(&[
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-i",
+            "-",
+        ]);
+    } else {
+        ff_args.extend_from_slice(&[
+            "-i",
+            "-",
+            "-vf",
+            "scale=in_range=full:out_range=tv,format=yuv420p",
+        ]);
+    }
     match args.encoder {
         CliEncoder::X264 => {
             ff_args.extend_from_slice(&[
@@ -1030,7 +1051,49 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         .stderr(Stdio::inherit())
         .spawn()?;
 
-    {
+    if engine.can_pack_yuv420() {
+        let stdin = ff.stdin.take().expect("piped stdin");
+        let frame_len = (dims.0 * dims.1 * 3 / 2) as usize;
+        let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        for _ in 0..4 {
+            let _ = tx_free.send(vec![0u8; frame_len]);
+        }
+        let writer_handle = std::thread::spawn(move || -> io::Result<()> {
+            let mut writer = BufWriter::with_capacity(frame_len.min(4 * 1024 * 1024), stdin);
+            while let Ok(buf) = rx_full.recv() {
+                writer.write_all(&buf)?;
+                let _ = tx_free.send(buf);
+            }
+            writer.flush()
+        });
+
+        let cameras: Vec<_> = (0..total)
+            .map(|f| tl.frame(f))
+            .collect::<Result<Vec<_>, _>>()?;
+        engine.render_stream_yuv420(cameras, |f, yuv_bytes| {
+            let mut buf = rx_free
+                .recv()
+                .map_err(|e| LensError::Readback(format!("writer closed early: {e}")))?;
+            buf.copy_from_slice(yuv_bytes);
+            tx_full
+                .send(buf)
+                .map_err(|e| LensError::Readback(format!("writer send failed: {e}")))?;
+            if (f + 1) % 60 == 0 || f + 1 == total {
+                eprintln!(
+                    "rendered {}/{total} frames ({:.2}s, {:.1} fps)",
+                    f + 1,
+                    t0.elapsed().as_secs_f32(),
+                    (f + 1) as f32 / t0.elapsed().as_secs_f32().max(0.01)
+                );
+            }
+            Ok(())
+        })?;
+        drop(tx_full);
+        writer_handle
+            .join()
+            .map_err(|_| CliError::Usage("writer thread panicked".to_string()))??;
+    } else {
         let stdin = ff.stdin.take().expect("piped stdin");
         let mut writer = BufWriter::new(stdin);
         for f in 0..total {
