@@ -1,0 +1,13 @@
+[package]
+name = "understudy-build-optics"
+description = "Physical camera framing, depth of field, and shot-list timeline evaluation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+understudy-build-device.workspace = true

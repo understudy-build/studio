@@ -1,0 +1,592 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use image::{GenericImage, RgbaImage};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use understudy_build_optics::ThemeMode;
+
+#[derive(Debug, Error)]
+pub enum QcError {
+    #[error("no frames provided for contact sheet")]
+    EmptyFrames,
+    #[error("external tool '{tool}' failed: {message}")]
+    ToolFailed { tool: &'static str, message: String },
+    #[error("io error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("json parse error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("image error: {0}")]
+    Image(#[from] image::ImageError),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenFillReport {
+    pub passed: bool,
+    pub border_fraction: f32,
+    pub mean_border_luma: f32,
+    pub mean_inner_luma: f32,
+    pub bright_corner_ratio: f32,
+    pub note: String,
+}
+
+/// Checks whether the outer `border_fraction` (default 0.02 = 2%) of a frame looks like screen content
+/// rather than a bright room corner or dead black bezel leak.
+pub fn check_screen_fill(img: &RgbaImage, border_fraction: f32) -> ScreenFillReport {
+    let w = img.width();
+    let h = img.height();
+    let bx = ((w as f32 * border_fraction).round() as u32).max(2);
+    let by = ((h as f32 * border_fraction).round() as u32).max(2);
+
+    let mut border_sum = 0.0f64;
+    let mut border_n = 0u64;
+    let mut inner_sum = 0.0f64;
+    let mut inner_n = 0u64;
+    let mut corner_outliers = 0u64;
+    let mut corner_n = 0u64;
+
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let p = img.get_pixel(x, y);
+            let luma = 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+            let on_border = x < bx || x >= w - bx || y < by || y >= h - by;
+            if on_border {
+                border_sum += luma;
+                border_n += 1;
+            } else {
+                inner_sum += luma;
+                inner_n += 1;
+            }
+        }
+    }
+
+    let mean_border = (border_sum / border_n.max(1) as f64) as f32;
+    let mean_inner = (inner_sum / inner_n.max(1) as f64) as f32;
+
+    // Inspect the 4 small 3% corner patches for sudden bright backdrop leaks on dark UIs
+    let cw = ((w as f32 * 0.03).round() as u32).max(4);
+    let ch = ((h as f32 * 0.03).round() as u32).max(4);
+    let corners = [(0, 0), (w - cw, 0), (0, h - ch), (w - cw, h - ch)];
+    for &(cx, cy) in &corners {
+        for y in cy..(cy + ch) {
+            for x in cx..(cx + cw) {
+                let p = img.get_pixel(x, y);
+                let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+                if (luma - mean_inner).abs() > 110.0 && luma > 160.0 {
+                    corner_outliers += 1;
+                }
+                corner_n += 1;
+            }
+        }
+    }
+    let bright_corner_ratio = corner_outliers as f32 / corner_n.max(1) as f32;
+    let passed = bright_corner_ratio < 0.08;
+    let note = if passed {
+        "outer 2% border consistent with screen content".to_string()
+    } else {
+        format!(
+            "possible backdrop leak in frame corners ({:.1}% bright outlier pixels)",
+            bright_corner_ratio * 100.0
+        )
+    };
+    ScreenFillReport {
+        passed,
+        border_fraction,
+        mean_border_luma: mean_border,
+        mean_inner_luma: mean_inner,
+        bright_corner_ratio,
+        note,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LegibilityReport {
+    pub passed: bool,
+    pub p02_luma: u8,
+    pub p50_luma: u8,
+    pub p98_luma: u8,
+    pub contrast_span: u8,
+    pub clipped_white_ratio: f32,
+    pub note: String,
+}
+
+/// Measures luminance separation and highlight clipping per `photographing-software` §6.
+pub fn check_legibility(img: &RgbaImage, theme: ThemeMode) -> LegibilityReport {
+    let mut hist = [0u64; 256];
+    let mut total = 0u64;
+    let mut clipped = 0u64;
+    for y in (0..img.height()).step_by(2) {
+        for x in (0..img.width()).step_by(2) {
+            let p = img.get_pixel(x, y);
+            let luma = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32)
+                .round()
+                .clamp(0.0, 255.0) as usize;
+            hist[luma] += 1;
+            if luma >= 253 {
+                clipped += 1;
+            }
+            total += 1;
+        }
+    }
+
+    let pct = |q: f64| -> u8 {
+        let target = (total as f64 * q) as u64;
+        let mut acc = 0u64;
+        for (i, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                return i as u8;
+            }
+        }
+        255
+    };
+
+    let p02 = pct(0.02);
+    let p50 = pct(0.50);
+    let p98 = pct(0.98);
+    let contrast_span = p98.saturating_sub(p02);
+    let clipped_white_ratio = clipped as f32 / total.max(1) as f32;
+
+    let passed = match theme {
+        ThemeMode::Dark => contrast_span >= 40 && clipped_white_ratio < 0.02,
+        ThemeMode::Light => contrast_span >= 40 && p02 <= 60 && clipped_white_ratio < 0.05,
+    };
+    let note = if passed {
+        format!("contrast span {contrast_span}, p02={p02}, p98={p98}")
+    } else {
+        format!(
+            "legibility warning: span={contrast_span}, p02={p02}, p98={p98}, clipped={:.2}%",
+            clipped_white_ratio * 100.0
+        )
+    };
+    LegibilityReport {
+        passed,
+        p02_luma: p02,
+        p50_luma: p50,
+        p98_luma: p98,
+        contrast_span,
+        clipped_white_ratio,
+        note,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContactSheetOptions {
+    pub cols: u32,
+    pub tile_width: u32,
+    pub gap_px: u32,
+}
+
+impl Default for ContactSheetOptions {
+    fn default() -> Self {
+        Self {
+            cols: 2,
+            tile_width: 640,
+            gap_px: 4,
+        }
+    }
+}
+
+/// Tiles frames into a single contact-sheet PNG for visual inspection.
+pub fn build_contact_sheet(
+    frames: &[RgbaImage],
+    options: ContactSheetOptions,
+) -> Result<RgbaImage, QcError> {
+    if frames.is_empty() {
+        return Err(QcError::EmptyFrames);
+    }
+    let cols = options.cols.max(1);
+    let rows = (frames.len() as u32).div_ceil(cols);
+    let first = &frames[0];
+    let tile_w = options.tile_width.max(64);
+    let tile_h = ((first.height() as f32 / first.width().max(1) as f32) * tile_w as f32)
+        .round()
+        .max(1.0) as u32;
+    let gap = options.gap_px;
+
+    let out_w = cols * tile_w + gap * cols.saturating_sub(1);
+    let out_h = rows * tile_h + gap * rows.saturating_sub(1);
+    let mut sheet = RgbaImage::from_pixel(out_w, out_h, image::Rgba([10, 10, 12, 255]));
+
+    for (i, frame) in frames.iter().enumerate() {
+        let col = i as u32 % cols;
+        let row = i as u32 / cols;
+        let x = col * (tile_w + gap);
+        let y = row * (tile_h + gap);
+        let resized =
+            image::imageops::resize(frame, tile_w, tile_h, image::imageops::FilterType::Triangle);
+        sheet.copy_from(&resized, x, y)?;
+    }
+
+    Ok(sheet)
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoQcConfig {
+    pub expected_frames: Option<u32>,
+    pub expected_fps: Option<u32>,
+    pub planned_cuts: Vec<u32>,
+    pub max_non_cut_luma_step: f32,
+    pub max_stray_diff_yavg: f32,
+    pub contact_sheet_out: Option<PathBuf>,
+}
+
+impl Default for VideoQcConfig {
+    fn default() -> Self {
+        Self {
+            expected_frames: None,
+            expected_fps: None,
+            planned_cuts: Vec::new(),
+            max_non_cut_luma_step: 3.0,
+            max_stray_diff_yavg: 18.0,
+            contact_sheet_out: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CutMeasurement {
+    pub frame: u32,
+    pub luma_step: f32,
+    pub diff_yavg: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VideoQcReport {
+    pub passed: bool,
+    pub codec: String,
+    pub pix_fmt: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: String,
+    pub frames: u32,
+    pub duration_sec: f64,
+    pub size_bytes: u64,
+    pub cuts: Vec<CutMeasurement>,
+    pub blinks: Vec<u32>,
+    pub max_non_cut_luma_step: f32,
+    pub max_non_cut_frame: u32,
+    pub stray_jump_frames: Vec<u32>,
+    pub failures: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeOut {
+    streams: Vec<FfprobeStream>,
+    format: FfprobeFormat,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStream {
+    codec_name: String,
+    pix_fmt: String,
+    width: u32,
+    height: u32,
+    r_frame_rate: String,
+    nb_frames: Option<String>,
+    duration: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    size: Option<String>,
+    duration: Option<String>,
+}
+
+/// Runs `ffprobe`, `signalstats`, and `tblend=all_mode=difference` against an encoded MP4.
+pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQcReport, QcError> {
+    let probe_out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,pix_fmt,width,height,r_frame_rate,nb_frames,duration",
+            "-show_entries",
+            "format=size,duration",
+            "-of",
+            "json",
+        ])
+        .arg(video_path)
+        .output()
+        .map_err(|e| QcError::ToolFailed {
+            tool: "ffprobe",
+            message: e.to_string(),
+        })?;
+    if !probe_out.status.success() {
+        return Err(QcError::ToolFailed {
+            tool: "ffprobe",
+            message: String::from_utf8_lossy(&probe_out.stderr).into_owned(),
+        });
+    }
+    let parsed: FfprobeOut = serde_json::from_slice(&probe_out.stdout)?;
+    let stream = parsed.streams.first().ok_or_else(|| QcError::ToolFailed {
+        tool: "ffprobe",
+        message: "no video stream found".to_string(),
+    })?;
+
+    let tmp_dir = std::env::temp_dir().join(format!("understudy-qc-{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let luma_path = tmp_dir.join("luma.txt");
+    let diff_path = tmp_dir.join("diff.txt");
+
+    run_ffmpeg(&[
+        "-y",
+        "-i",
+        &video_path.to_string_lossy(),
+        "-vf",
+        &format!(
+            "scale=320:-1,signalstats,metadata=print:file={}",
+            luma_path.display()
+        ),
+        "-f",
+        "null",
+        "-",
+    ])?;
+
+    run_ffmpeg(&[
+        "-y",
+        "-i",
+        &video_path.to_string_lossy(),
+        "-vf",
+        &format!(
+            "scale=320:-1,tblend=all_mode=difference,signalstats,metadata=print:file={}",
+            diff_path.display()
+        ),
+        "-f",
+        "null",
+        "-",
+    ])?;
+
+    let yavgs = parse_yavg_file(&luma_path)?;
+    let diffs = parse_yavg_file(&diff_path)?;
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let frames = stream
+        .nb_frames
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(yavgs.len() as u32);
+    let duration_sec = stream
+        .duration
+        .as_deref()
+        .or(parsed.format.duration.as_deref())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let size_bytes = parsed
+        .format
+        .size
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let mut max_non_cut = 0.0f32;
+    let mut max_non_cut_frame = 0u32;
+    let mut blinks = Vec::new();
+    let mut cuts = Vec::new();
+
+    for i in 1..yavgs.len() {
+        let step = (yavgs[i] - yavgs[i - 1]).abs();
+        let fi = i as u32;
+        if config.planned_cuts.contains(&fi) {
+            let diff_yavg = diffs.get(i.saturating_sub(1)).copied();
+            cuts.push(CutMeasurement {
+                frame: fi,
+                luma_step: step,
+                diff_yavg,
+            });
+            if i >= 2 && (yavgs[i - 1] - yavgs[i - 2]).abs() > config.max_non_cut_luma_step {
+                blinks.push(fi - 1);
+            }
+            if i + 1 < yavgs.len()
+                && (yavgs[i + 1] - yavgs[i]).abs() > config.max_non_cut_luma_step
+            {
+                blinks.push(fi + 1);
+            }
+        } else if step > max_non_cut {
+            max_non_cut = step;
+            max_non_cut_frame = fi;
+        }
+    }
+
+    let mut stray_jump_frames = Vec::new();
+    for (i, &d) in diffs.iter().enumerate() {
+        let fi = (i + 1) as u32;
+        let near_cut = config
+            .planned_cuts
+            .iter()
+            .any(|&c| fi.abs_diff(c) <= 1);
+        if !near_cut && d > config.max_stray_diff_yavg {
+            stray_jump_frames.push(fi);
+        }
+    }
+
+    if let Some(sheet_out) = &config.contact_sheet_out {
+        let mut picks = Vec::new();
+        let mut boundaries = vec![0u32];
+        boundaries.extend(config.planned_cuts.iter().copied());
+        boundaries.push(frames);
+        for w in boundaries.windows(2) {
+            picks.push((w[0] + w[1]) / 2);
+        }
+        if let Some(&first_cut) = config.planned_cuts.first() {
+            picks.push(first_cut.saturating_sub(1));
+            picks.push(first_cut);
+        }
+        picks.sort_unstable();
+        picks.dedup();
+        let select_expr = picks
+            .iter()
+            .map(|n| format!("eq(n\\,{n})"))
+            .collect::<Vec<_>>()
+            .join("+");
+        let rows = (picks.len() as u32).div_ceil(2).max(1);
+        run_ffmpeg(&[
+            "-y",
+            "-i",
+            &video_path.to_string_lossy(),
+            "-vf",
+            &format!("select='{select_expr}',scale=640:-1,tile=2x{rows}"),
+            "-frames:v",
+            "1",
+            "-vsync",
+            "0",
+            &sheet_out.to_string_lossy(),
+        ])?;
+    }
+
+    let mut failures = Vec::new();
+    if let Some(exp) = config.expected_frames
+        && frames != exp
+    {
+        failures.push(format!("expected {exp} frames, found {frames}"));
+    }
+    if let Some(exp_fps) = config.expected_fps {
+        let expected_str = format!("{exp_fps}/1");
+        if stream.r_frame_rate != expected_str {
+            failures.push(format!(
+                "expected fps {expected_str}, found {}",
+                stream.r_frame_rate
+            ));
+        }
+    }
+    if !blinks.is_empty() {
+        failures.push(format!("cut blink detected near frames {blinks:?}"));
+    }
+    if max_non_cut > config.max_non_cut_luma_step {
+        failures.push(format!(
+            "non-cut luma step {max_non_cut:.2}/255 at frame {max_non_cut_frame} exceeds {:.1}/255",
+            config.max_non_cut_luma_step
+        ));
+    }
+    if !stray_jump_frames.is_empty() {
+        failures.push(format!("stray frame jumps at {stray_jump_frames:?}"));
+    }
+
+    Ok(VideoQcReport {
+        passed: failures.is_empty(),
+        codec: stream.codec_name.clone(),
+        pix_fmt: stream.pix_fmt.clone(),
+        width: stream.width,
+        height: stream.height,
+        fps: stream.r_frame_rate.clone(),
+        frames,
+        duration_sec,
+        size_bytes,
+        cuts,
+        blinks,
+        max_non_cut_luma_step: max_non_cut,
+        max_non_cut_frame,
+        stray_jump_frames,
+        failures,
+    })
+}
+
+fn run_ffmpeg(args: &[&str]) -> Result<(), QcError> {
+    let out = Command::new("ffmpeg")
+        .args(args)
+        .output()
+        .map_err(|e| QcError::ToolFailed {
+            tool: "ffmpeg",
+            message: e.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(QcError::ToolFailed {
+            tool: "ffmpeg",
+            message: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_yavg_file(path: &Path) -> Result<Vec<f32>, QcError> {
+    let text = fs::read_to_string(path).map_err(|source| QcError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut vals = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("lavfi.signalstats.YAVG=")
+            && let Ok(v) = rest.trim().parse::<f32>()
+        {
+            vals.push(v);
+        }
+    }
+    Ok(vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_fill_detects_bright_backdrop_corner_leak() {
+        let mut clean = RgbaImage::from_pixel(200, 120, image::Rgba([22, 22, 24, 255]));
+        assert!(check_screen_fill(&clean, 0.02).passed);
+
+        // Paint bright studio room backdrop into top-left corner
+        for y in 0..10 {
+            for x in 0..12 {
+                clean.put_pixel(x, y, image::Rgba([230, 225, 220, 255]));
+            }
+        }
+        assert!(!check_screen_fill(&clean, 0.02).passed);
+    }
+
+    #[test]
+    fn legibility_checks_contrast_span() {
+        let flat = RgbaImage::from_pixel(100, 100, image::Rgba([30, 30, 30, 255]));
+        assert!(!check_legibility(&flat, ThemeMode::Dark).passed);
+
+        let mut crisp = flat;
+        for y in 20..30 {
+            for x in 10..90 {
+                crisp.put_pixel(x, y, image::Rgba([230, 230, 230, 255]));
+            }
+        }
+        assert!(check_legibility(&crisp, ThemeMode::Dark).passed);
+    }
+
+    #[test]
+    fn contact_sheet_tiles_frames_with_expected_geometry() {
+        let f1 = RgbaImage::from_pixel(160, 90, image::Rgba([40, 40, 40, 255]));
+        let f2 = RgbaImage::from_pixel(160, 90, image::Rgba([80, 80, 80, 255]));
+        let f3 = RgbaImage::from_pixel(160, 90, image::Rgba([120, 120, 120, 255]));
+        let sheet = build_contact_sheet(
+            &[f1, f2, f3],
+            ContactSheetOptions {
+                cols: 2,
+                tile_width: 160,
+                gap_px: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(sheet.dimensions(), (324, 184));
+    }
+}

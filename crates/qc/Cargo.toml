@@ -1,0 +1,15 @@
+[package]
+name = "understudy-build-qc"
+description = "Automated screen-fill, legibility, cut-blink, and contact-sheet verification for software films and photos."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+understudy-build-optics.workspace = true

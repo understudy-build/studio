@@ -1,0 +1,24 @@
+[package]
+name = "understudy-build-studio"
+description = "Composable CLI for capturing, framing, photographing, filming, and verifying software visuals."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "studio"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+understudy-build-chrome.workspace = true
+understudy-build-device.workspace = true
+understudy-build-lens.workspace = true
+understudy-build-optics.workspace = true
+understudy-build-qc.workspace = true
