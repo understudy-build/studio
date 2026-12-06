@@ -6,7 +6,7 @@ use std::io::Write;
 use bytemuck::{Pod, Zeroable};
 use image::RgbaImage;
 use thiserror::Error;
-use understudy_build_device::DeviceSpec;
+use understudy_build_device::{ChassisFinish, DeviceSpec};
 use understudy_build_optics::{CameraState, ThemeMode};
 
 pub use hdri::{HdriError, HdriImage};
@@ -35,6 +35,9 @@ struct SceneUniforms {
     corners: [f32; 4],
     page_params: [f32; 4],
     env_params: [f32; 4],
+    chassis_dims: [f32; 4],
+    chassis_extra: [f32; 4],
+    trackpad_dims: [f32; 4],
 }
 
 #[repr(C)]
@@ -61,11 +64,14 @@ pub struct LensConfig {
     pub device: DeviceSpec,
     pub page_image: RgbaImage,
     pub chrome_image: Option<RgbaImage>,
+    pub desk_image: Option<RgbaImage>,
     pub hdri: HdriImage,
     pub width: u32,
     pub height: u32,
     pub page_height_pt: f32,
     pub include_chrome: bool,
+    pub render_chassis: bool,
+    pub finish: ChassisFinish,
     pub theme: ThemeMode,
     pub lid_tilt_rad: f32,
     pub hdri_rot_rad: f32,
@@ -83,6 +89,8 @@ pub struct LensEngine {
     height: u32,
     page_height_pt: f32,
     include_chrome: bool,
+    render_chassis: bool,
+    finish: ChassisFinish,
     theme: ThemeMode,
     lid_tilt_rad: f32,
     hdri_rot_rad: f32,
@@ -177,6 +185,17 @@ impl LensEngine {
             ..Default::default()
         });
 
+        let desk_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("desk-repeat-aniso"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+
         // Mipmap blit pipeline (used for static textures once and scene color every frame)
         let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mipmap-wgsl"),
@@ -237,6 +256,23 @@ impl LensEngine {
             &mip_bgl,
             &lin_sampler,
             &config.hdri,
+        );
+        let desk_fallback;
+        let desk_img = match &config.desk_image {
+            Some(img) => img,
+            None => {
+                desk_fallback = synthetic_walnut_desk(256, 256);
+                &desk_fallback
+            }
+        };
+        let desk_tex = upload_rgba8_mipmapped(
+            &device,
+            &queue,
+            &mip_rgba8_pipeline,
+            &mip_bgl,
+            &lin_sampler,
+            desk_img,
+            "desk-tex",
         );
 
         // Render targets
@@ -352,8 +388,10 @@ impl LensEngine {
                 tex_entry(1, wgpu::TextureSampleType::Float { filterable: true }),
                 tex_entry(2, wgpu::TextureSampleType::Float { filterable: true }),
                 tex_entry(3, wgpu::TextureSampleType::Float { filterable: true }),
-                samp_entry(4, wgpu::SamplerBindingType::Filtering),
+                tex_entry(4, wgpu::TextureSampleType::Float { filterable: true }),
                 samp_entry(5, wgpu::SamplerBindingType::Filtering),
+                samp_entry(6, wgpu::SamplerBindingType::Filtering),
+                samp_entry(7, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let scene_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -397,6 +435,7 @@ impl LensEngine {
         let page_view = page_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let chrome_view = chrome_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let hdri_view = hdri_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let desk_view = desk_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene-bg"),
             layout: &scene_bgl,
@@ -419,11 +458,19 @@ impl LensEngine {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&aniso_sampler),
+                    resource: wgpu::BindingResource::TextureView(&desk_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&aniso_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
                     resource: wgpu::BindingResource::Sampler(&hdri_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&desk_sampler),
                 },
             ],
         });
@@ -532,6 +579,8 @@ impl LensEngine {
             height: h,
             page_height_pt: config.page_height_pt,
             include_chrome: config.include_chrome,
+            render_chassis: config.render_chassis,
+            finish: config.finish,
             theme: config.theme,
             lid_tilt_rad: config.lid_tilt_rad,
             hdri_rot_rad: config.hdri_rot_rad,
@@ -575,6 +624,34 @@ impl LensEngine {
         let page_view_h = self.spec.page_viewport_pt(self.include_chrome).height;
         let chrome_frac = self.spec.chrome_fraction(self.include_chrome);
 
+        let finish_mode = match self.finish {
+            ChassisFinish::SpaceBlack => 0.0,
+            ChassisFinish::Silver => 1.0,
+        };
+        let (chassis_dims, chassis_extra, trackpad_dims) = match self.spec.laptop_chassis_mm {
+            Some(c) if self.render_chassis => (
+                [
+                    c.base_width_mm * 0.001,
+                    c.base_depth_mm * 0.001,
+                    c.base_thickness_mm * 0.001,
+                    c.lid_thickness_mm * 0.001,
+                ],
+                [
+                    c.base_corner_mm * 0.001,
+                    c.keyboard_width_mm * 0.001,
+                    c.keyboard_depth_mm * 0.001,
+                    c.keyboard_hinge_offset_mm * 0.001,
+                ],
+                [
+                    c.trackpad_width_mm * 0.001,
+                    c.trackpad_depth_mm * 0.001,
+                    c.trackpad_front_offset_mm * 0.001,
+                    1.0,
+                ],
+            ),
+            _ => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, if self.render_chassis { 1.0 } else { 0.0 }]),
+        };
+
         let scene_u = SceneUniforms {
             cam_pos: [cam.cam_pos[0], cam.cam_pos[1], cam.cam_pos[2], cam.tan_half_vfov],
             cam_right: [cam.cam_right[0], cam.cam_right[1], cam.cam_right[2], self.width as f32],
@@ -594,7 +671,10 @@ impl LensEngine {
                 self.page_height_pt,
                 self.screen_brightness,
             ],
-            env_params: [self.hdri_rot_rad, self.hdri_exposure, self.glare, 0.0],
+            env_params: [self.hdri_rot_rad, self.hdri_exposure, self.glare, finish_mode],
+            chassis_dims,
+            chassis_extra,
+            trackpad_dims,
         };
         let halation = match self.theme {
             ThemeMode::Dark => 0.045,
@@ -795,6 +875,24 @@ pub fn write_rgb24(rgba: &[u8], scratch: &mut Vec<u8>, writer: &mut impl Write) 
         scratch.push(px[2]);
     }
     writer.write_all(scratch)
+}
+
+fn synthetic_walnut_desk(width: u32, height: u32) -> RgbaImage {
+    let mut img = RgbaImage::new(width, height);
+    for y in 0..height {
+        let v = y as f32 / height as f32;
+        for x in 0..width {
+            let u = x as f32 / width as f32;
+            let wave = (v * 38.0 + (u * std::f32::consts::TAU).sin() * 1.4).sin() * 0.5 + 0.5;
+            let fine = ((v * 180.0 + u * 12.0).sin() * 0.5 + 0.5) * 0.15;
+            let tone = 0.24 + wave * 0.10 + fine;
+            let r = (tone * 255.0 * 1.05).clamp(0.0, 255.0) as u8;
+            let g = (tone * 255.0 * 0.78).clamp(0.0, 255.0) as u8;
+            let b = (tone * 255.0 * 0.58).clamp(0.0, 255.0) as u8;
+            img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+    img
 }
 
 fn mip_count(w: u32, h: u32) -> u32 {
@@ -1082,13 +1180,16 @@ mod tests {
                 focus_u: ParamCurve::Const(0.0),
                 focus_v: ParamCurve::Const(0.0),
                 yaw_deg: ParamCurve::Const(0.0),
+                pitch_deg: None,
                 dist_scale: ParamCurve::Const(0.9),
+                dist_in_screen_heights: None,
                 f_number: ParamCurve::Const(2.8),
                 scroll_pt: ParamCurve::Const(0.0),
                 roll_deg: ParamCurve::Const(0.0),
                 easing: EasingKind::Linear,
                 rack_window: None,
                 align_top: false,
+                clamp_to_screen: true,
             }],
         })
         .unwrap();
@@ -1097,11 +1198,14 @@ mod tests {
             device: spec,
             page_image: page,
             chrome_image: None,
+            desk_image: None,
             hdri: HdriImage::synthetic_studio(64, 32),
             width: 320,
             height: 180,
             page_height_pt: 893.0,
             include_chrome: false,
+            render_chassis: false,
+            finish: ChassisFinish::SpaceBlack,
             theme: ThemeMode::Dark,
             lid_tilt_rad: tl.lid_tilt_rad(),
             hdri_rot_rad: 3.65,
@@ -1118,5 +1222,50 @@ mod tests {
         let center = img.get_pixel(160, 60)[0];
         let dark = img.get_pixel(160, 160)[0];
         assert!(center > dark + 80, "expected bright center ({center}) > dark ({dark})");
+    }
+
+    #[test]
+    fn renders_full_3d_laptop_chassis_and_desk_on_headless_gpu() {
+        use understudy_build_optics::{PhotoRecipe, PhotoRecipeOptions};
+        let page = RgbaImage::from_pixel(256, 256, image::Rgba([28, 28, 32, 255]));
+        let tl = Timeline::build(PhotoRecipe::DeskThreeQuarter.into_shot_list(PhotoRecipeOptions {
+            device: DeviceId::MacbookPro14,
+            width: 320,
+            height: 214,
+            page_height_pt: 893.0,
+            domain: None,
+            theme: ThemeMode::Dark,
+            include_chrome: false,
+            scroll_pt: 0.0,
+        }))
+        .unwrap();
+
+        let mut engine = LensEngine::new(LensConfig {
+            device: tl.device(),
+            page_image: page,
+            chrome_image: None,
+            desk_image: None,
+            hdri: HdriImage::synthetic_studio(64, 32),
+            width: 320,
+            height: 214,
+            page_height_pt: 893.0,
+            include_chrome: false,
+            render_chassis: true,
+            finish: ChassisFinish::Silver,
+            theme: ThemeMode::Dark,
+            lid_tilt_rad: tl.lid_tilt_rad(),
+            hdri_rot_rad: 3.65,
+            hdri_exposure: 0.72,
+            glare: 0.09,
+            screen_brightness: 0.94,
+            grain_strength: 0.02,
+        })
+        .expect("3d chassis gpu init");
+
+        let img = engine.render_image(&tl.frame(0).unwrap()).expect("3d render");
+        assert_eq!(img.dimensions(), (320, 214));
+        // Confirm non-black image rendered across laptop/desk/backdrop
+        let sum: u64 = img.pixels().map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64).sum();
+        assert!(sum > 100_000, "expected non-trivial 3D render");
     }
 }

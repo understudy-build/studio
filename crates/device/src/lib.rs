@@ -106,6 +106,19 @@ impl DeviceId {
                     menu_bar_pt: 37.0,
                     toolbar_pt: 52.0,
                 }),
+                laptop_chassis_mm: Some(LaptopChassisMm {
+                    base_width_mm: 312.6,
+                    base_depth_mm: 221.2,
+                    base_thickness_mm: 11.0,
+                    lid_thickness_mm: 4.5,
+                    base_corner_mm: 12.0,
+                    keyboard_width_mm: 264.0,
+                    keyboard_depth_mm: 106.0,
+                    keyboard_hinge_offset_mm: 9.0,
+                    trackpad_width_mm: 135.0,
+                    trackpad_depth_mm: 82.0,
+                    trackpad_front_offset_mm: 10.0,
+                }),
             },
             Self::MacbookPro16 => DeviceSpec {
                 id: self,
@@ -138,6 +151,19 @@ impl DeviceId {
                     menu_bar_pt: 37.0,
                     toolbar_pt: 52.0,
                 }),
+                laptop_chassis_mm: Some(LaptopChassisMm {
+                    base_width_mm: 355.7,
+                    base_depth_mm: 248.1,
+                    base_thickness_mm: 12.0,
+                    lid_thickness_mm: 4.8,
+                    base_corner_mm: 13.0,
+                    keyboard_width_mm: 276.0,
+                    keyboard_depth_mm: 112.0,
+                    keyboard_hinge_offset_mm: 10.0,
+                    trackpad_width_mm: 160.0,
+                    trackpad_depth_mm: 100.0,
+                    trackpad_front_offset_mm: 12.0,
+                }),
             },
             Self::MacbookNeo13 => DeviceSpec {
                 id: self,
@@ -167,6 +193,19 @@ impl DeviceId {
                 browser_chrome_pt: Some(BrowserChromeMetrics {
                     menu_bar_pt: 37.0,
                     toolbar_pt: 52.0,
+                }),
+                laptop_chassis_mm: Some(LaptopChassisMm {
+                    base_width_mm: 304.1,
+                    base_depth_mm: 215.0,
+                    base_thickness_mm: 8.5,
+                    lid_thickness_mm: 3.8,
+                    base_corner_mm: 12.0,
+                    keyboard_width_mm: 262.0,
+                    keyboard_depth_mm: 104.0,
+                    keyboard_hinge_offset_mm: 9.0,
+                    trackpad_width_mm: 130.0,
+                    trackpad_depth_mm: 80.0,
+                    trackpad_front_offset_mm: 10.0,
                 }),
             },
             Self::StudioDisplay => DeviceSpec {
@@ -198,6 +237,7 @@ impl DeviceId {
                     menu_bar_pt: 37.0,
                     toolbar_pt: 52.0,
                 }),
+                laptop_chassis_mm: None,
             },
             Self::Iphone17 => DeviceSpec {
                 id: self,
@@ -228,6 +268,7 @@ impl DeviceId {
                 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
             Self::Iphone18Pro => DeviceSpec {
                 id: self,
@@ -258,6 +299,7 @@ impl DeviceId {
                 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
             Self::Iphone18ProMax => DeviceSpec {
                 id: self,
@@ -288,6 +330,7 @@ impl DeviceId {
                 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
             Self::IphoneAir => DeviceSpec {
                 id: self,
@@ -318,6 +361,7 @@ impl DeviceId {
                 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
             Self::IphoneDuoClosed => DeviceSpec {
                 id: self,
@@ -347,6 +391,7 @@ impl DeviceId {
                 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
             Self::IphoneDuoOpen => DeviceSpec {
                 id: self,
@@ -372,6 +417,7 @@ impl DeviceId {
                 cutout: Cutout::None,
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
             Self::IpadPro11 => DeviceSpec {
                 id: self,
@@ -399,6 +445,7 @@ impl DeviceId {
                 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
             Self::IpadPro13 => DeviceSpec {
                 id: self,
@@ -426,6 +473,7 @@ impl DeviceId {
                 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
+                laptop_chassis_mm: None,
             },
         }
     }
@@ -532,6 +580,29 @@ pub enum Cutout {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChassisFinish {
+    #[default]
+    SpaceBlack,
+    Silver,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LaptopChassisMm {
+    pub base_width_mm: f32,
+    pub base_depth_mm: f32,
+    pub base_thickness_mm: f32,
+    pub lid_thickness_mm: f32,
+    pub base_corner_mm: f32,
+    pub keyboard_width_mm: f32,
+    pub keyboard_depth_mm: f32,
+    pub keyboard_hinge_offset_mm: f32,
+    pub trackpad_width_mm: f32,
+    pub trackpad_depth_mm: f32,
+    pub trackpad_front_offset_mm: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSpec {
     pub id: DeviceId,
@@ -547,6 +618,7 @@ pub struct DeviceSpec {
     pub cutout: Cutout,
     pub default_tilt_deg: f32,
     pub browser_chrome_pt: Option<BrowserChromeMetrics>,
+    pub laptop_chassis_mm: Option<LaptopChassisMm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

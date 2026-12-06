@@ -23,13 +23,15 @@ cargo run --release -- validate examples/understudy.json
 # Render 960x540 start/end preview frames + contact sheet + screen-fill QC
 cargo run --release -- preview examples/understudy.json --page full-page.png --hdri room.hdr -o contact-sheet.png
 
-# Render 1080p offline on GPU and encode BT.709 H.264 MP4 (+ optional CRF 22 web copy)
-cargo run --release -- render examples/understudy.json --page full-page.png --hdri room.hdr -o film.mp4 --web-out film-web.mp4
+# Render 1080p offline on GPU and encode BT.709 H.264 MP4 (fast hardware encode on macOS, or archival libx264)
+cargo run --release -- render examples/understudy.json --page full-page.png --hdri room.hdr --encoder videotoolbox --crf 20 -o film.mp4
+cargo run --release -- render examples/understudy.json --page full-page.png --hdri room.hdr --encoder x264 --preset fast --crf 20 -o film.mp4
 
 # Verify timing, cut blinks, non-cut luma stability, and stray jumps on the encoded MP4
 cargo run --release -- qc film.mp4 --shots examples/understudy.json --contact-sheet final-sheet.png
 
-# Render a standalone 2D PNG device frame or 3D optical still photo
+# Render a standalone 2D PNG device frame or full-3D optical photograph (with laptop chassis, keyboard, and desk)
 cargo run --release -- frame --device iphone-18-pro --input shot.png -o framed.png
-cargo run --release -- photo --page full-page.png --hdri room.hdr --yaw -14 --f-number 2.8 -o hero.png
+cargo run --release -- photo --recipe desk-three-quarter --finish silver --page full-page.png --hdri room.hdr --desk-tex wood.jpg -o desk.png
+cargo run --release -- photo --recipe full-device --finish space-black --page full-page.png --hdri room.hdr --desk-tex wood.jpg -o full.png
 ```

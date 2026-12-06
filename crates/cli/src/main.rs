@@ -11,10 +11,11 @@ use understudy_build_chrome::{
     BrowserChromeSpec, ChromeError, ChromeTheme, DeviceFrameOptions, MediaFit,
     render_browser_chrome, render_device_frame, stitch_slices,
 };
-use understudy_build_device::{DeviceError, DeviceId, FrameSvgOptions};
+use understudy_build_device::{ChassisFinish, DeviceError, DeviceId, FrameSvgOptions};
 use understudy_build_lens::{HdriError, HdriImage, LensConfig, LensEngine, LensError, write_rgb24};
 use understudy_build_optics::{
-    EasingKind, HandheldSpec, OpticsError, ParamCurve, ShotList, ShotSpec, ThemeMode, Timeline,
+    EasingKind, HandheldSpec, OpticsError, ParamCurve, PhotoRecipe, PhotoRecipeOptions, ShotList,
+    ShotSpec, ThemeMode, Timeline,
 };
 use understudy_build_qc::{
     ContactSheetOptions, QcError, VideoQcConfig, build_contact_sheet, check_legibility,
@@ -94,6 +95,71 @@ impl From<CliFit> for MediaFit {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliEncoder {
+    X264,
+    Videotoolbox,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliPreset {
+    Ultrafast,
+    Fast,
+    Medium,
+    Slow,
+}
+
+impl CliPreset {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ultrafast => "ultrafast",
+            Self::Fast => "fast",
+            Self::Medium => "medium",
+            Self::Slow => "slow",
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliFinish {
+    SpaceBlack,
+    Silver,
+}
+
+impl From<CliFinish> for ChassisFinish {
+    fn from(v: CliFinish) -> Self {
+        match v {
+            CliFinish::SpaceBlack => ChassisFinish::SpaceBlack,
+            CliFinish::Silver => ChassisFinish::Silver,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliRecipe {
+    StraightOn,
+    LowCloseup,
+    TextMacro,
+    EdgeMacro,
+    SquareShallow,
+    DeskThreeQuarter,
+    FullDevice,
+}
+
+impl From<CliRecipe> for PhotoRecipe {
+    fn from(v: CliRecipe) -> Self {
+        match v {
+            CliRecipe::StraightOn => PhotoRecipe::StraightOn,
+            CliRecipe::LowCloseup => PhotoRecipe::LowCloseup,
+            CliRecipe::TextMacro => PhotoRecipe::TextMacro,
+            CliRecipe::EdgeMacro => PhotoRecipe::EdgeMacro,
+            CliRecipe::SquareShallow => PhotoRecipe::SquareShallow,
+            CliRecipe::DeskThreeQuarter => PhotoRecipe::DeskThreeQuarter,
+            CliRecipe::FullDevice => PhotoRecipe::FullDevice,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// List supported hardware specs and viewport sizes.
@@ -131,32 +197,46 @@ enum Commands {
         page: PathBuf,
         #[arg(long)]
         hdri: Option<PathBuf>,
+        #[arg(long)]
+        desk_tex: Option<PathBuf>,
         #[arg(short, long)]
         out: PathBuf,
         #[arg(long, default_value = "macbook-pro-14")]
         device: String,
+        #[arg(long, value_enum)]
+        recipe: Option<CliRecipe>,
+        #[arg(long, value_enum, default_value_t = CliFinish::SpaceBlack)]
+        finish: CliFinish,
         #[arg(long, default_value_t = 1920)]
         width: u32,
         #[arg(long, default_value_t = 1080)]
         height: u32,
-        #[arg(long, default_value_t = -14.0, allow_hyphen_values = true)]
-        yaw: f32,
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        aim_u: f32,
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        aim_v: f32,
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        focus_u: f32,
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        focus_v: f32,
-        #[arg(long, default_value_t = 0.96)]
-        dist_scale: f32,
-        #[arg(long, default_value_t = 2.8)]
-        f_number: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        yaw: Option<f32>,
+        #[arg(long, allow_hyphen_values = true)]
+        pitch: Option<f32>,
+        #[arg(long, allow_hyphen_values = true)]
+        tilt: Option<f32>,
+        #[arg(long, allow_hyphen_values = true)]
+        aim_u: Option<f32>,
+        #[arg(long, allow_hyphen_values = true)]
+        aim_v: Option<f32>,
+        #[arg(long, allow_hyphen_values = true)]
+        focus_u: Option<f32>,
+        #[arg(long, allow_hyphen_values = true)]
+        focus_v: Option<f32>,
+        #[arg(long)]
+        dist_scale: Option<f32>,
+        #[arg(long)]
+        dist_h: Option<f32>,
+        #[arg(long)]
+        f_number: Option<f32>,
         #[arg(long, default_value_t = 0.0)]
         scroll: f32,
         #[arg(long, default_value_t = 2578.0)]
         page_height_pt: f32,
+        #[arg(long)]
+        hdri_rot: Option<f32>,
         #[arg(long)]
         domain: Option<String>,
         #[arg(long, value_enum, default_value_t = CliTheme::Dark)]
@@ -165,6 +245,8 @@ enum Commands {
         no_chrome: bool,
         #[arg(long)]
         align_top: bool,
+        #[arg(long)]
+        unclamped: bool,
     },
     /// Render start and end preview frames for every shot plus a contact sheet and QC summary.
     Preview {
@@ -173,6 +255,8 @@ enum Commands {
         page: Option<PathBuf>,
         #[arg(long)]
         hdri: Option<PathBuf>,
+        #[arg(long)]
+        desk_tex: Option<PathBuf>,
         #[arg(short, long)]
         out: PathBuf,
         #[arg(long)]
@@ -189,10 +273,16 @@ enum Commands {
         page: Option<PathBuf>,
         #[arg(long)]
         hdri: Option<PathBuf>,
+        #[arg(long)]
+        desk_tex: Option<PathBuf>,
         #[arg(short, long)]
         out: Option<PathBuf>,
         #[arg(long)]
         web_out: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliEncoder::X264)]
+        encoder: CliEncoder,
+        #[arg(long, value_enum, default_value_t = CliPreset::Slow)]
+        preset: CliPreset,
         #[arg(long, default_value_t = 14)]
         crf: u8,
         #[arg(long)]
@@ -234,62 +324,93 @@ fn run() -> Result<(), CliError> {
         Commands::Photo {
             page,
             hdri,
+            desk_tex,
             out,
             device,
+            recipe,
+            finish,
             width,
             height,
             yaw,
+            pitch,
+            tilt,
             aim_u,
             aim_v,
             focus_u,
             focus_v,
             dist_scale,
+            dist_h,
             f_number,
             scroll,
             page_height_pt,
+            hdri_rot,
             domain,
             theme,
             no_chrome,
             align_top,
+            unclamped,
         } => cmd_photo(PhotoArgs {
             page,
             hdri,
+            desk_tex,
             out,
             device,
+            recipe,
+            finish,
             width,
             height,
             yaw,
+            pitch,
+            tilt,
             aim_u,
             aim_v,
             focus_u,
             focus_v,
             dist_scale,
+            dist_h,
             f_number,
             scroll,
             page_height_pt,
+            hdri_rot,
             domain,
             theme,
             no_chrome,
             align_top,
+            unclamped,
         }),
         Commands::Preview {
             shots,
             page,
             hdri,
+            desk_tex,
             out,
             frames_dir,
             width,
             height,
-        } => cmd_preview(&shots, page, hdri, &out, frames_dir, (width, height)),
+        } => cmd_preview(&shots, page, hdri, desk_tex, &out, frames_dir, (width, height)),
         Commands::Render {
             shots,
             page,
             hdri,
+            desk_tex,
             out,
             web_out,
+            encoder,
+            preset,
             crf,
             raw,
-        } => cmd_render(&shots, page, hdri, out, web_out, crf, raw),
+        } => cmd_render(RenderArgs {
+            shots,
+            page,
+            hdri,
+            desk_tex,
+            out,
+            web_out,
+            encoder,
+            preset,
+            crf,
+            raw,
+        }),
         Commands::Qc {
             video,
             shots,
@@ -421,69 +542,150 @@ fn cmd_validate(shots_path: &Path) -> Result<(), CliError> {
 struct PhotoArgs {
     page: PathBuf,
     hdri: Option<PathBuf>,
+    desk_tex: Option<PathBuf>,
     out: PathBuf,
     device: String,
+    recipe: Option<CliRecipe>,
+    finish: CliFinish,
     width: u32,
     height: u32,
-    yaw: f32,
-    aim_u: f32,
-    aim_v: f32,
-    focus_u: f32,
-    focus_v: f32,
-    dist_scale: f32,
-    f_number: f32,
+    yaw: Option<f32>,
+    pitch: Option<f32>,
+    tilt: Option<f32>,
+    aim_u: Option<f32>,
+    aim_v: Option<f32>,
+    focus_u: Option<f32>,
+    focus_v: Option<f32>,
+    dist_scale: Option<f32>,
+    dist_h: Option<f32>,
+    f_number: Option<f32>,
     scroll: f32,
     page_height_pt: f32,
+    hdri_rot: Option<f32>,
     domain: Option<String>,
     theme: CliTheme,
     no_chrome: bool,
     align_top: bool,
+    unclamped: bool,
 }
 
 fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
     let device_id = args.device.parse::<DeviceId>()?;
     let theme: ThemeMode = args.theme.into();
-    let list = ShotList {
-        device: device_id,
-        width: args.width,
-        height: args.height,
-        fps: 30,
-        vfov_deg: 36.0,
-        lid_tilt_deg: None,
-        page_height_pt: args.page_height_pt,
-        include_chrome: !args.no_chrome,
-        domain: args.domain.clone(),
-        theme,
-        hdri_rot_rad: 3.65,
-        hdri_exposure: 0.65,
-        glare: 0.09,
-        screen_brightness: 0.94,
-        handheld: HandheldSpec {
-            enabled: false,
-            ..Default::default()
-        },
-        page_image: None,
-        hdri_path: None,
-        shots: vec![ShotSpec {
-            name: "photo".to_string(),
-            move_label: "Still".to_string(),
-            duration_sec: 1.0,
-            aim_u: ParamCurve::Const(args.aim_u),
-            aim_v: ParamCurve::Const(args.aim_v),
-            focus_u: ParamCurve::Const(args.focus_u),
-            focus_v: ParamCurve::Const(args.focus_v),
-            yaw_deg: ParamCurve::Const(args.yaw),
-            dist_scale: ParamCurve::Const(args.dist_scale),
-            f_number: ParamCurve::Const(args.f_number),
-            scroll_pt: ParamCurve::Const(args.scroll),
-            roll_deg: ParamCurve::Const(0.0),
-            easing: EasingKind::Linear,
-            rack_window: None,
-            align_top: args.align_top,
-        }],
+    let mut list = if let Some(recipe) = args.recipe {
+        PhotoRecipe::from(recipe).into_shot_list(PhotoRecipeOptions {
+            device: device_id,
+            width: args.width,
+            height: args.height,
+            page_height_pt: args.page_height_pt,
+            domain: args.domain.clone(),
+            theme,
+            include_chrome: !args.no_chrome,
+            scroll_pt: args.scroll,
+        })
+    } else {
+        ShotList {
+            device: device_id,
+            width: args.width,
+            height: args.height,
+            fps: 30,
+            vfov_deg: 36.0,
+            lid_tilt_deg: args.tilt,
+            page_height_pt: args.page_height_pt,
+            include_chrome: !args.no_chrome,
+            domain: args.domain.clone(),
+            theme,
+            hdri_rot_rad: 3.65,
+            hdri_exposure: 0.68,
+            glare: 0.09,
+            screen_brightness: 0.94,
+            handheld: HandheldSpec {
+                enabled: false,
+                ..Default::default()
+            },
+            page_image: None,
+            hdri_path: None,
+            shots: vec![ShotSpec {
+                name: "photo".to_string(),
+                move_label: "Still".to_string(),
+                duration_sec: 1.0,
+                aim_u: ParamCurve::Const(args.aim_u.unwrap_or(0.0)),
+                aim_v: ParamCurve::Const(args.aim_v.unwrap_or(0.0)),
+                focus_u: ParamCurve::Const(args.focus_u.unwrap_or(0.0)),
+                focus_v: ParamCurve::Const(args.focus_v.unwrap_or(0.0)),
+                yaw_deg: ParamCurve::Const(args.yaw.unwrap_or(-14.0)),
+                pitch_deg: args.pitch.map(ParamCurve::Const),
+                dist_scale: ParamCurve::Const(args.dist_scale.unwrap_or(0.96)),
+                dist_in_screen_heights: args.dist_h.map(ParamCurve::Const),
+                f_number: ParamCurve::Const(args.f_number.unwrap_or(2.8)),
+                scroll_pt: ParamCurve::Const(args.scroll),
+                roll_deg: ParamCurve::Const(0.0),
+                easing: EasingKind::Linear,
+                rack_window: None,
+                align_top: args.align_top,
+                clamp_to_screen: !args.unclamped && args.dist_h.is_none(),
+            }],
+        }
     };
+
+    // Apply any explicit CLI overrides on top of the recipe
+    if let Some(t) = args.tilt {
+        list.lid_tilt_deg = Some(t);
+    }
+    if let Some(rot) = args.hdri_rot {
+        list.hdri_rot_rad = rot;
+    }
+    if let Some(shot) = list.shots.first_mut() {
+        if let Some(y) = args.yaw {
+            shot.yaw_deg = ParamCurve::Const(y);
+        }
+        if let Some(p) = args.pitch {
+            shot.pitch_deg = Some(ParamCurve::Const(p));
+        }
+        if let Some(u) = args.aim_u {
+            shot.aim_u = ParamCurve::Const(u);
+        }
+        if let Some(v) = args.aim_v {
+            shot.aim_v = ParamCurve::Const(v);
+        }
+        if let Some(u) = args.focus_u {
+            shot.focus_u = ParamCurve::Const(u);
+        }
+        if let Some(v) = args.focus_v {
+            shot.focus_v = ParamCurve::Const(v);
+        }
+        if let Some(ds) = args.dist_scale {
+            shot.dist_scale = ParamCurve::Const(ds);
+            shot.dist_in_screen_heights = None;
+        }
+        if let Some(dh) = args.dist_h {
+            shot.dist_in_screen_heights = Some(ParamCurve::Const(dh));
+        }
+        if let Some(f) = args.f_number {
+            shot.f_number = ParamCurve::Const(f);
+        }
+        if args.unclamped {
+            shot.clamp_to_screen = false;
+        }
+    }
+
+    let render_chassis = args.recipe.is_some()
+        || args.unclamped
+        || args.desk_tex.is_some()
+        || args.dist_h.is_some();
+
     let tl = Timeline::build(list)?;
-    let mut engine = build_engine(&tl, &args.page, args.hdri.as_deref(), (args.width, args.height))?;
+    let mut engine = build_engine(
+        &tl,
+        EngineAssets {
+            page_path: &args.page,
+            hdri_path: args.hdri.as_deref(),
+            desk_path: args.desk_tex.as_deref(),
+            dims: (args.width, args.height),
+            render_chassis,
+            finish: args.finish.into(),
+        },
+    )?;
     let cam = tl.frame(0)?;
     let img = engine.render_image(&cam)?;
     if let Some(parent) = args.out.parent()
@@ -492,17 +694,38 @@ fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
         fs::create_dir_all(parent)?;
     }
     img.save(&args.out)?;
-    let fill = check_screen_fill(&img, 0.02);
     let leg = check_legibility(&img, theme);
-    println!(
-        "rendered {}x{} photo -> {} (fill: {}, legibility: {})",
-        img.width(),
-        img.height(),
-        args.out.display(),
-        fill.note,
-        leg.note
-    );
+    if !render_chassis {
+        let fill = check_screen_fill(&img, 0.02);
+        println!(
+            "rendered {}x{} photo -> {} (fill: {}, legibility: {})",
+            img.width(),
+            img.height(),
+            args.out.display(),
+            fill.note,
+            leg.note
+        );
+    } else {
+        println!(
+            "rendered {}x{} 3D photo -> {} (dist={:.3}m, focus={:.3}m, legibility: {})",
+            img.width(),
+            img.height(),
+            args.out.display(),
+            cam.dist_m,
+            cam.focus_dist_m,
+            leg.note
+        );
+    }
     Ok(())
+}
+
+struct EngineAssets<'a> {
+    page_path: &'a Path,
+    hdri_path: Option<&'a Path>,
+    desk_path: Option<&'a Path>,
+    dims: (u32, u32),
+    render_chassis: bool,
+    finish: ChassisFinish,
 }
 
 fn resolve_asset_path(
@@ -526,16 +749,15 @@ fn resolve_asset_path(
     )))
 }
 
-fn build_engine(
-    tl: &Timeline,
-    page_path: &Path,
-    hdri_path: Option<&Path>,
-    dims: (u32, u32),
-) -> Result<LensEngine, CliError> {
-    let page_image = image::open(page_path)?.to_rgba8();
-    let hdri = match hdri_path {
+fn build_engine(tl: &Timeline, assets: EngineAssets<'_>) -> Result<LensEngine, CliError> {
+    let page_image = image::open(assets.page_path)?.to_rgba8();
+    let hdri = match assets.hdri_path {
         Some(p) => HdriImage::load(p)?,
         None => HdriImage::synthetic_studio(256, 128),
+    };
+    let desk_image = match assets.desk_path {
+        Some(p) => Some(image::open(p)?.to_rgba8()),
+        None => None,
     };
     let spec = tl.spec();
     let chrome_image = if spec.include_chrome && tl.device().browser_chrome_pt.is_some() {
@@ -559,11 +781,14 @@ fn build_engine(
         device: tl.device(),
         page_image,
         chrome_image,
+        desk_image,
         hdri,
-        width: dims.0,
-        height: dims.1,
+        width: assets.dims.0,
+        height: assets.dims.1,
         page_height_pt: spec.page_height_pt,
         include_chrome: spec.include_chrome,
+        render_chassis: assets.render_chassis,
+        finish: assets.finish,
         theme: spec.theme,
         lid_tilt_rad: tl.lid_tilt_rad(),
         hdri_rot_rad: spec.hdri_rot_rad,
@@ -578,6 +803,7 @@ fn cmd_preview(
     shots_path: &Path,
     page_override: Option<PathBuf>,
     hdri_override: Option<PathBuf>,
+    desk_override: Option<PathBuf>,
     out_sheet: &Path,
     frames_dir: Option<PathBuf>,
     dims: (u32, u32),
@@ -602,7 +828,19 @@ fn cmd_preview(
         }),
     };
 
-    let mut engine = build_engine(&tl, &page_path, hdri_path.as_deref(), dims)?;
+    let render_chassis = desk_override.is_some()
+        || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
+    let mut engine = build_engine(
+        &tl,
+        EngineAssets {
+            page_path: &page_path,
+            hdri_path: hdri_path.as_deref(),
+            desk_path: desk_override.as_deref(),
+            dims,
+            render_chassis,
+            finish: ChassisFinish::SpaceBlack,
+        },
+    )?;
     if let Some(dir) = &frames_dir {
         fs::create_dir_all(dir)?;
     }
@@ -618,7 +856,7 @@ fn cmd_preview(
             let img = engine.render_image(&cam)?;
             let fill = check_screen_fill(&img, 0.02);
             let leg = check_legibility(&img, tl.spec().theme);
-            if !fill.passed {
+            if !fill.passed && tl.spec().shots[span.index].clamp_to_screen {
                 fill_failures += 1;
             }
             if let Some(dir) = &frames_dir {
@@ -660,46 +898,63 @@ fn cmd_preview(
     Ok(())
 }
 
-fn cmd_render(
-    shots_path: &Path,
-    page_override: Option<PathBuf>,
-    hdri_override: Option<PathBuf>,
-    out_mp4: Option<PathBuf>,
+struct RenderArgs {
+    shots: PathBuf,
+    page: Option<PathBuf>,
+    hdri: Option<PathBuf>,
+    desk_tex: Option<PathBuf>,
+    out: Option<PathBuf>,
     web_out: Option<PathBuf>,
+    encoder: CliEncoder,
+    preset: CliPreset,
     crf: u8,
-    raw_stdout: bool,
-) -> Result<(), CliError> {
-    if !raw_stdout && out_mp4.is_none() {
+    raw: bool,
+}
+
+fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
+    if !args.raw && args.out.is_none() {
         return Err(CliError::Usage(
             "pass either --out <film.mp4> or --raw (streams RGB24 to stdout)".to_string(),
         ));
     }
     let t0 = Instant::now();
-    let tl = load_timeline(shots_path)?;
+    let tl = load_timeline(&args.shots)?;
     let page_path = resolve_asset_path(
-        page_override,
+        args.page,
         tl.spec().page_image.as_deref(),
-        shots_path,
+        &args.shots,
         "page",
     )?;
-    let hdri_path = match hdri_override {
+    let hdri_path = match args.hdri {
         Some(p) => Some(p),
         None => tl.spec().hdri_path.as_deref().map(|s| {
             let p = PathBuf::from(s);
             if p.is_absolute() {
                 p
             } else {
-                shots_path.parent().unwrap_or_else(|| Path::new(".")).join(p)
+                args.shots.parent().unwrap_or_else(|| Path::new(".")).join(p)
             }
         }),
     };
 
     let dims = (tl.spec().width, tl.spec().height);
-    let mut engine = build_engine(&tl, &page_path, hdri_path.as_deref(), dims)?;
+    let render_chassis = args.desk_tex.is_some()
+        || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
+    let mut engine = build_engine(
+        &tl,
+        EngineAssets {
+            page_path: &page_path,
+            hdri_path: hdri_path.as_deref(),
+            desk_path: args.desk_tex.as_deref(),
+            dims,
+            render_chassis,
+            finish: ChassisFinish::SpaceBlack,
+        },
+    )?;
     let total = tl.total_frames();
     let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
 
-    if raw_stdout {
+    if args.raw {
         let stdout = io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
         for f in 0..total {
@@ -711,47 +966,65 @@ fn cmd_render(
         return Ok(());
     }
 
-    let mp4_path = out_mp4.expect("checked above");
+    let mp4_path = args.out.expect("checked above");
     if let Some(parent) = mp4_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
 
+    let size_arg = format!("{}x{}", dims.0, dims.1);
+    let fps_arg = tl.spec().fps.to_string();
+    let crf_arg = args.crf.to_string();
+    let vt_q = if args.crf <= 16 { "78" } else { "65" };
+
+    let mut ff_args = vec![
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &size_arg,
+        "-r",
+        &fps_arg,
+        "-i",
+        "-",
+        "-vf",
+        "scale=in_range=full:out_range=tv,format=yuv420p",
+    ];
+    match args.encoder {
+        CliEncoder::X264 => {
+            ff_args.extend_from_slice(&[
+                "-c:v",
+                "libx264",
+                "-preset",
+                args.preset.as_str(),
+                "-crf",
+                &crf_arg,
+            ]);
+        }
+        CliEncoder::Videotoolbox => {
+            ff_args.extend_from_slice(&["-c:v", "h264_videotoolbox", "-q:v", vt_q]);
+        }
+    }
+    ff_args.extend_from_slice(&[
+        "-pix_fmt",
+        "yuv420p",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-movflags",
+        "+faststart",
+    ]);
+
     let mut ff = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            &format!("{}x{}", dims.0, dims.1),
-            "-r",
-            &tl.spec().fps.to_string(),
-            "-i",
-            "-",
-            "-vf",
-            "scale=in_range=full:out_range=tv,format=yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "slow",
-            "-crf",
-            &crf.to_string(),
-            "-pix_fmt",
-            "yuv420p",
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-movflags",
-            "+faststart",
-        ])
+        .args(&ff_args)
         .arg(&mp4_path)
         .stdin(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -781,7 +1054,7 @@ fn cmd_render(
         return Err(CliError::Usage(format!("ffmpeg exited with {status}")));
     }
 
-    if let Some(web_path) = web_out {
+    if let Some(web_path) = args.web_out {
         if let Some(parent) = web_path.parent()
             && !parent.as_os_str().is_empty()
         {

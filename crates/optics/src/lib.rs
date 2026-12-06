@@ -131,6 +131,91 @@ pub struct HandheldOffset {
     pub dist_mult: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PhotoRecipe {
+    StraightOn,
+    LowCloseup,
+    TextMacro,
+    EdgeMacro,
+    SquareShallow,
+    DeskThreeQuarter,
+    FullDevice,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhotoRecipeOptions {
+    pub device: DeviceId,
+    pub width: u32,
+    pub height: u32,
+    pub page_height_pt: f32,
+    pub domain: Option<String>,
+    pub theme: ThemeMode,
+    pub include_chrome: bool,
+    pub scroll_pt: f32,
+}
+
+impl PhotoRecipe {
+    /// Builds a single-frame `ShotList` matching the `photographing-software` shot recipes table.
+    pub fn into_shot_list(self, opts: PhotoRecipeOptions) -> ShotList {
+        let (yaw, pitch, dist_h, vfov, tilt, f_number, aim_u, aim_v, focus_u, focus_v, clamp) =
+            match self {
+                Self::StraightOn => (-16.0, None, 1.6, 36.0, 6.0, 2.8, 0.0, 0.04, -0.18, 0.18, false),
+                Self::LowCloseup => (-34.0, Some(-17.0), 1.3, 40.0, 14.0, 1.8, 0.0, 0.14, 0.0, 0.18, false),
+                Self::TextMacro => (-30.0, Some(-5.0), 0.6, 38.0, 12.0, 1.4, -0.22, 0.20, -0.22, 0.20, false),
+                Self::EdgeMacro => (40.0, Some(-8.0), 0.8, 42.0, 14.0, 1.8, 0.28, 0.10, 0.28, 0.10, false),
+                Self::SquareShallow => (0.0, Some(-6.0), 1.5, 34.0, 0.0, 1.2, -0.15, 0.15, -0.22, 0.20, false),
+                Self::DeskThreeQuarter => (40.0, Some(22.0), 2.2, 34.0, 20.0, 2.8, 0.05, -0.26, 0.12, -0.05, false),
+                Self::FullDevice => (-12.0, Some(8.0), 3.0, 42.0, 6.0, 8.0, 0.0, -0.20, 0.0, 0.05, false),
+            };
+        ShotList {
+            device: opts.device,
+            width: opts.width,
+            height: opts.height,
+            fps: 30,
+            vfov_deg: vfov,
+            lid_tilt_deg: Some(tilt),
+            page_height_pt: opts.page_height_pt,
+            include_chrome: opts.include_chrome,
+            domain: opts.domain,
+            theme: opts.theme,
+            hdri_rot_rad: match self {
+                Self::FullDevice => 1.85,
+                _ => 3.65,
+            },
+            hdri_exposure: 0.65,
+            glare: 0.09,
+            screen_brightness: 0.94,
+            handheld: HandheldSpec {
+                enabled: false,
+                ..Default::default()
+            },
+            page_image: None,
+            hdri_path: None,
+            shots: vec![ShotSpec {
+                name: format!("{self:?}"),
+                move_label: "Still".to_string(),
+                duration_sec: 1.0,
+                aim_u: ParamCurve::Const(aim_u),
+                aim_v: ParamCurve::Const(aim_v),
+                focus_u: ParamCurve::Const(focus_u),
+                focus_v: ParamCurve::Const(focus_v),
+                yaw_deg: ParamCurve::Const(yaw),
+                pitch_deg: pitch.map(ParamCurve::Const),
+                dist_scale: ParamCurve::Const(1.0),
+                dist_in_screen_heights: Some(ParamCurve::Const(dist_h)),
+                f_number: ParamCurve::Const(f_number),
+                scroll_pt: ParamCurve::Const(opts.scroll_pt),
+                roll_deg: ParamCurve::Const(0.0),
+                easing: EasingKind::Linear,
+                rack_window: None,
+                align_top: false,
+                clamp_to_screen: clamp,
+            }],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShotSpec {
     pub name: String,
@@ -142,7 +227,13 @@ pub struct ShotSpec {
     pub focus_u: ParamCurve,
     pub focus_v: ParamCurve,
     pub yaw_deg: ParamCurve,
+    /// Optional explicit camera elevation in degrees. When omitted, keeps lid verticals parallel.
+    #[serde(default)]
+    pub pitch_deg: Option<ParamCurve>,
     pub dist_scale: ParamCurve,
+    /// Optional physical distance in screen heights (H), overriding `dist_scale` (used by photo recipes).
+    #[serde(default)]
+    pub dist_in_screen_heights: Option<ParamCurve>,
     #[serde(default = "default_f_number")]
     pub f_number: ParamCurve,
     #[serde(default)]
@@ -157,6 +248,9 @@ pub struct ShotSpec {
     /// Pin the top of the frame to the screen's top edge so OS/browser chrome stays visible.
     #[serde(default)]
     pub align_top: bool,
+    /// Clamp aim inside screen bounds so no bezel or room edge enters the frame (default: true).
+    #[serde(default = "default_true")]
+    pub clamp_to_screen: bool,
 }
 
 fn default_f_number() -> ParamCurve {
@@ -478,31 +572,43 @@ impl Timeline {
 
         let yaw_deg = shot.yaw_deg.sample(e) + hh.yaw_deg;
         let yaw = yaw_deg.to_radians();
-        let pitch = level_pitch(tilt, yaw) + hh.pitch_deg.to_radians();
+        let pitch = match shot.pitch_deg {
+            Some(p_curve) => p_curve.sample(e).to_radians() + hh.pitch_deg.to_radians(),
+            None => level_pitch(tilt, yaw) + hh.pitch_deg.to_radians(),
+        };
         let screen = self.device.screen_m();
 
-        let base_dist = full_fill_distance(FillQuery {
-            screen_w_m: screen.width,
-            screen_h_m: screen.height,
-            yaw_rad: yaw,
-            vfov_rad: vfov,
-            aspect,
-            margin: 1.045,
-        });
-        let dist = base_dist * shot.dist_scale.sample(e) * hh.dist_mult;
+        let dist = match shot.dist_in_screen_heights {
+            Some(h_mult) => (h_mult.sample(e) * screen.height * hh.dist_mult).max(0.03),
+            None => {
+                let base_dist = full_fill_distance(FillQuery {
+                    screen_w_m: screen.width,
+                    screen_h_m: screen.height,
+                    yaw_rad: yaw,
+                    vfov_rad: vfov,
+                    aspect,
+                    margin: 1.045,
+                });
+                base_dist * shot.dist_scale.sample(e) * hh.dist_mult
+            }
+        };
 
-        let (clamped_aim_u, clamped_aim_v) = clamp_aim_inside_screen(
-            (shot.aim_u.sample(e), shot.aim_v.sample(e)),
-            ClampContext {
-                screen_w_m: screen.width,
-                screen_h_m: screen.height,
-                dist_m: dist,
-                yaw_rad: yaw,
-                tan_v,
-                tan_h,
-                align_top: shot.align_top,
-            },
-        );
+        let (clamped_aim_u, clamped_aim_v) = if shot.clamp_to_screen {
+            clamp_aim_inside_screen(
+                (shot.aim_u.sample(e), shot.aim_v.sample(e)),
+                ClampContext {
+                    screen_w_m: screen.width,
+                    screen_h_m: screen.height,
+                    dist_m: dist,
+                    yaw_rad: yaw,
+                    tan_v,
+                    tan_h,
+                    align_top: shot.align_top,
+                },
+            )
+        } else {
+            (shot.aim_u.sample(e), shot.aim_v.sample(e))
+        };
 
         let target = self.device.screen_point_m(clamped_aim_u, clamped_aim_v, tilt);
         let dir_from_target = [
@@ -708,13 +814,16 @@ mod tests {
             focus_u: ParamCurve::Range(-0.34, -0.18),
             focus_v: ParamCurve::Const(0.22),
             yaw_deg: ParamCurve::Range(-22.0, -17.0),
+            pitch_deg: None,
             dist_scale: ParamCurve::Const(0.48),
+            dist_in_screen_heights: None,
             f_number: ParamCurve::Const(3.2),
             scroll_pt: ParamCurve::Const(0.0),
             roll_deg: ParamCurve::Const(0.0),
             easing: EasingKind::Glide,
             rack_window: None,
             align_top: false,
+            clamp_to_screen: true,
         }
     }
 
@@ -831,5 +940,24 @@ mod tests {
         .unwrap();
         assert_eq!(tl.cut_frames(), &[105, 240]);
         assert_eq!(tl.total_frames(), 330);
+    }
+
+    #[test]
+    fn photo_recipes_honor_screen_height_distances_and_unclamped_framing() {
+        let list = PhotoRecipe::DeskThreeQuarter.into_shot_list(PhotoRecipeOptions {
+            device: DeviceId::MacbookPro14,
+            width: 1500,
+            height: 1000,
+            page_height_pt: 2578.0,
+            domain: Some("understudy.build".to_string()),
+            theme: ThemeMode::Dark,
+            include_chrome: true,
+            scroll_pt: 0.0,
+        });
+        let tl = Timeline::build(list).unwrap();
+        let cam = tl.frame(0).unwrap();
+        let expected_dist = 2.2 * DeviceId::MacbookPro14.spec().screen_m().height;
+        assert!((cam.dist_m - expected_dist).abs() < 1e-4);
+        assert!((cam.clamped_aim_v - (-0.26)).abs() < 1e-5);
     }
 }
