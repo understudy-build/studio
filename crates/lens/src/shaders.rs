@@ -920,8 +920,8 @@ struct FinishPackUniforms {
   u_word_offset: u32,
   v_word_offset: u32,
   packed_nv12: u32,
-  _pad0: u32,
-  _pad1: u32,
+  vignette: f32,
+  tone: f32,      // 1 = film tone curve and tint, 0 = neutral
 };
 
 @group(0) @binding(0) var<uniform> u: FinishPackUniforms;
@@ -929,6 +929,14 @@ struct FinishPackUniforms {
 @group(0) @binding(2) var dof_half_tex: texture_2d<f32>;
 @group(0) @binding(3) var lin_samp: sampler;
 @group(0) @binding(4) var<storage, read_write> out_words: array<u32>;
+@group(0) @binding(5) var overlay_tex: texture_2d<f32>;
+
+// The flat overlay, premultiplied sRGB, laid over the finished picture so it gets no
+// vignette, tone or grain.
+fn over_finished(srgb: vec3<f32>, pix: vec2<i32>) -> vec3<f32> {
+  let o = textureLoad(overlay_tex, pix, 0);
+  return srgb * (1.0 - o.a) + o.rgb;
+}
 
 fn tone_curve(x_in: f32) -> f32 {
   let x = max(x_in, 0.0);
@@ -968,19 +976,20 @@ fn finish_pixel(px: f32, py: f32, inv_res: vec2<f32>, halo_add: vec3<f32>) -> ve
   }
 
   col = col + halo_add;
-  col = col * vec3<f32>(1.01, 1.00, 0.99);
-  let vig = 1.0 - smoothstep(0.22, 0.82, sqrt(r2)) * 0.18;
+  let film = u.tone > 0.5;
+  col = select(col, col * vec3<f32>(1.01, 1.00, 0.99), film);
+  let vig = 1.0 - smoothstep(0.22, 0.82, sqrt(r2)) * u.vignette;
   col = col * vig;
 
-  col = vec3<f32>(tone_curve(col.r), tone_curve(col.g), tone_curve(col.b));
-  col = col * 0.995 + vec3<f32>(0.003);
+  let toned = vec3<f32>(tone_curve(col.r), tone_curve(col.g), tone_curve(col.b)) * 0.995 + vec3<f32>(0.003);
+  col = select(col, toned, film);
 
   var srgb = pow(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
   let pos = vec2<f32>(px + 0.5, py + 0.5);
   let g1 = hash12(pos + vec2<f32>(u.frame_seed * 17.31, u.frame_seed * 43.17));
   let g2 = hash12(pos * 0.73 + vec2<f32>(u.frame_seed * 29.7, u.frame_seed * 11.9));
   let grain = ((g1 + g2) - 1.0) * u.grain_strength;
-  return clamp(srgb + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
+  return over_finished(clamp(srgb + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0)), vec2<i32>(i32(px), i32(py)));
 }
 
 fn luma_bt709_tv(rgb: vec3<f32>) -> u32 {
@@ -1110,15 +1119,23 @@ struct FinishRgbaUniforms {
   frame_seed: f32,
   grain_strength: f32,
   halation: f32,
+  vignette: f32,
+  tone: f32,      // 1 = film tone curve and tint, 0 = neutral
   _pad0: f32,
-  _pad1: f32,
-  _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: FinishRgbaUniforms;
 @group(0) @binding(1) var scene_col: texture_2d<f32>;
 @group(0) @binding(2) var dof_half_tex: texture_2d<f32>;
 @group(0) @binding(3) var lin_samp: sampler;
+@group(0) @binding(4) var overlay_tex: texture_2d<f32>;
+
+// The flat overlay, premultiplied sRGB, laid over the finished picture so it gets no
+// vignette, tone or grain.
+fn over_finished(srgb: vec3<f32>, pix: vec2<i32>) -> vec3<f32> {
+  let o = textureLoad(overlay_tex, pix, 0);
+  return srgb * (1.0 - o.a) + o.rgb;
+}
 
 fn tone_curve(x_in: f32) -> f32 {
   let x = max(x_in, 0.0);
@@ -1163,12 +1180,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     col = col + max(halo - vec3<f32>(0.08), vec3<f32>(0.0)) * u.halation;
   }
 
-  col = col * vec3<f32>(1.01, 1.00, 0.99);
-  let vig = 1.0 - smoothstep(0.22, 0.82, sqrt(r2)) * 0.18;
+  let film = u.tone > 0.5;
+  col = select(col, col * vec3<f32>(1.01, 1.00, 0.99), film);
+  let vig = 1.0 - smoothstep(0.22, 0.82, sqrt(r2)) * u.vignette;
   col = col * vig;
 
-  col = vec3<f32>(tone_curve(col.r), tone_curve(col.g), tone_curve(col.b));
-  col = col * 0.995 + vec3<f32>(0.003);
+  let toned = vec3<f32>(tone_curve(col.r), tone_curve(col.g), tone_curve(col.b)) * 0.995 + vec3<f32>(0.003);
+  col = select(col, toned, film);
 
   var srgb = pow(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
   let g1 = hash12(in.pos.xy + vec2<f32>(u.frame_seed * 17.31, u.frame_seed * 43.17));
@@ -1176,6 +1194,234 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let grain = ((g1 + g2) - 1.0) * u.grain_strength;
   srgb = clamp(srgb + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
 
-  return vec4<f32>(srgb, 1.0);
+  return vec4<f32>(over_finished(srgb, vec2<i32>(in.pos.xy)), 1.0);
+}
+"#;
+
+pub const STAGE_WGSL: &str = r#"
+struct View {
+  position: vec4<f32>,  // xyz = camera position, w = tan(vfov / 2)
+  right: vec4<f32>,     // xyz = right, w = aspect
+  up: vec4<f32>,        // xyz = up, w = near
+  forward: vec4<f32>,   // xyz = forward, w = far
+  dof: vec4<f32>,       // x = focus depth, y = coc scale (px), z = max blur (px)
+  pool: vec4<f32>,      // xyz = light pool center, w = radius (0 = no pool)
+};
+
+struct Quad {
+  center: vec4<f32>,    // xyz, w = opacity
+  half_u: vec4<f32>,    // xyz, w = corner radius
+  half_v: vec4<f32>,    // xyz, w = feather
+  color: vec4<f32>,     // linear rgb (backing color under transparent texels), w = 1 when textured
+  edge: vec4<f32>,      // rgb, w = hairline width (0 = none)
+  wipe: vec4<f32>,      // x = boundary (u), y = +1 new image right of it / -1 left / 0 none,
+                        // z = caret width (0 = none), w = caret glow radius
+  caret: vec4<f32>,     // rgb, w = glow strength
+  detail: vec4<f32>,    // u0, v0, u1, v1 of the detail patch (u1 <= u0 = none)
+  extra: vec4<f32>,     // x = pool dim, y = pool spread, zw = surface size
+};
+
+@group(0) @binding(0) var<uniform> view: View;
+@group(1) @binding(0) var<uniform> quad: Quad;
+@group(2) @binding(0) var tex_prev: texture_2d<f32>;
+@group(2) @binding(1) var tex_cur: texture_2d<f32>;
+@group(2) @binding(2) var tex_detail: texture_2d<f32>;
+@group(2) @binding(3) var samp: sampler;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) depth: f32,
+  @location(2) world: vec3<f32>,
+};
+
+struct Out {
+  @location(0) color: vec4<f32>,  // linear rgb, a = coverage
+  @location(1) coc: vec4<f32>,    // r = signed blur radius (px), a = coverage
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+  );
+  let c = corners[vid];
+  let world = quad.center.xyz + c.x * quad.half_u.xyz + c.y * quad.half_v.xyz;
+  let d = world - view.position.xyz;
+  let z = dot(d, view.forward.xyz);
+  let near = view.up.w;
+  let far = view.forward.w;
+  var out: VsOut;
+  // Clip space with w = view depth; depth maps [near, far] to [0, 1].
+  out.pos = vec4<f32>(
+    dot(d, view.right.xyz) / (view.position.w * view.right.w),
+    dot(d, view.up.xyz) / view.position.w,
+    far * (z - near) / (far - near),
+    z,
+  );
+  out.uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+  out.depth = z;
+  out.world = world;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> Out {
+  let size = quad.extra.zw;
+  let local = (in.uv - vec2<f32>(0.5)) * size;
+
+  // Rounded rectangle, antialiased in screen space at any distance.
+  let r = quad.half_u.w;
+  let q = abs(local) - size * 0.5 + vec2<f32>(r);
+  let sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+  let soft = max(quad.half_v.w, max(fwidth(sdf), 1e-5));
+  let coverage = 1.0 - smoothstep(-soft * 0.5, soft * 0.5, sdf);
+
+  // Sample everything in uniform control flow, then choose.
+  let prev = textureSample(tex_prev, samp, in.uv);
+  let cur = textureSample(tex_cur, samp, in.uv);
+  let span = max(quad.detail.zw - quad.detail.xy, vec2<f32>(1e-6));
+  let detail = textureSample(tex_detail, samp, clamp((in.uv - quad.detail.xy) / span, vec2<f32>(0.0), vec2<f32>(1.0)));
+
+  var texel = cur;
+  if (quad.wipe.y > 0.5) {
+    texel = select(prev, cur, in.uv.x >= quad.wipe.x);
+  } else if (quad.wipe.y < -0.5) {
+    texel = select(prev, cur, in.uv.x <= quad.wipe.x);
+  }
+  let in_detail = quad.detail.z > quad.detail.x
+    && all(in.uv >= quad.detail.xy) && all(in.uv <= quad.detail.zw);
+  texel = select(texel, detail, in_detail);
+  var col = select(quad.color.rgb, mix(quad.color.rgb, texel.rgb, texel.a), quad.color.w > 0.5);
+
+  // Warm key light: darker away from the pool around the camera target.
+  if (view.pool.w > 0.0 && quad.extra.x > 0.0) {
+    let rr = view.pool.w * quad.extra.y;
+    let d = distance(in.world, view.pool.xyz);
+    col = col * mix(1.0 - quad.extra.x, 1.0, exp(-d * d / (rr * rr)));
+  }
+
+  // Hairline just inside the edge.
+  if (quad.edge.w > 0.0) {
+    col = mix(col, quad.edge.rgb, smoothstep(-quad.edge.w, -quad.edge.w * 0.5, sdf));
+  }
+
+  // Caret riding the wipe boundary, with a soft glow.
+  if (quad.wipe.z > 0.0) {
+    let dx = abs(local.x - (quad.wipe.x - 0.5) * size.x);
+    let k = smoothstep(quad.wipe.z, quad.wipe.z / 6.0, dx)
+      + quad.caret.w * exp(-dx / max(quad.wipe.w, 1e-4));
+    col = mix(col, quad.caret.rgb, clamp(k, 0.0, 1.0));
+  }
+
+  let a = coverage * quad.center.w;
+  // Negative in front of the focus plane, positive behind it (the post chain's convention).
+  let coc = clamp(
+    (in.depth - view.dof.x) / max(in.depth, 1e-3) * view.dof.y,
+    -view.dof.z,
+    view.dof.z,
+  );
+  var out: Out;
+  out.color = vec4<f32>(col, a);
+  out.coc = vec4<f32>(coc, 0.0, 0.0, a);
+  return out;
+}
+"#;
+
+pub const SPRITE_WGSL: &str = r#"
+struct Sprite {
+  rect: vec4<f32>,    // x0, y0, x1, y1 in output pixels
+  color: vec4<f32>,   // linear rgb, w = 1 when textured
+  params: vec4<f32>,  // x = opacity, y = blur (px), zw = output size (px)
+};
+
+@group(0) @binding(0) var<uniform> sprite: Sprite;
+@group(1) @binding(0) var tex_prev: texture_2d<f32>;
+@group(1) @binding(1) var tex: texture_2d<f32>;
+@group(1) @binding(2) var tex_detail: texture_2d<f32>;
+@group(1) @binding(3) var samp: sampler;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+// cos/sin of the golden angle, to step around a Vogel spiral without trig in the loop.
+const GA_COS: f32 = -0.73736888;
+const GA_SIN: f32 = 0.67549029;
+const TAPS: i32 = 16;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+  );
+  let c = corners[vid];
+  let px = mix(sprite.rect.xy, sprite.rect.zw, c);
+  let ndc = px / sprite.params.zw * 2.0 - vec2<f32>(1.0);
+  var out: VsOut;
+  out.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+  out.uv = c;
+  return out;
+}
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+  let lo = c * 12.92;
+  let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+  return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+// Premultiplied sRGB for the overlay layer, so layers blend the way CSS and canvas do, in sRGB.
+// The finish lays the layer over the finished picture.
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  var texel = vec4<f32>(sprite.color.rgb, 1.0);
+  if (sprite.color.w > 0.5) {
+    let blur = sprite.params.y;
+    let size_px = max(sprite.rect.zw - sprite.rect.xy, vec2<f32>(1.0));
+    if (blur > 0.25) {
+      let texels_per_px = f32(textureDimensions(tex).x) / size_px.x;
+      let lod = log2(max(1.0, blur * texels_per_px / 3.0));
+      var dir = vec2<f32>(1.0, 0.0);
+      var rgb = vec3<f32>(0.0);
+      var alpha = 0.0;
+      for (var i = 0; i < TAPS; i = i + 1) {
+        dir = vec2<f32>(dir.x * GA_COS - dir.y * GA_SIN, dir.x * GA_SIN + dir.y * GA_COS);
+        let r = sqrt((f32(i) + 0.5) / f32(TAPS)) * blur;
+        let s = textureSampleLevel(tex, samp, in.uv + dir * r / size_px, lod);
+        rgb = rgb + s.rgb * s.a;
+        alpha = alpha + s.a;
+      }
+      texel = vec4<f32>(rgb / max(alpha, 1e-5), alpha / f32(TAPS));
+    } else {
+      texel = textureSampleLevel(tex, samp, in.uv, 0.0);
+    }
+  }
+  let a = texel.a * sprite.params.x;
+  return vec4<f32>(srgb_encode(texel.rgb) * a, a);
+}
+"#;
+
+pub const STAGE_PACK_WGSL: &str = r#"
+@group(0) @binding(0) var color_tex: texture_2d<f32>;
+@group(0) @binding(1) var coc_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var positions = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>( 3.0, -1.0),
+    vec2<f32>(-1.0,  3.0),
+  );
+  return vec4<f32>(positions[vid], 0.0, 1.0);
+}
+
+// Linear rgb + signed blur radius in alpha, the post chain's input.
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let p = vec2<i32>(pos.xy);
+  return vec4<f32>(textureLoad(color_tex, p, 0).rgb, textureLoad(coc_tex, p, 0).r);
 }
 "#;

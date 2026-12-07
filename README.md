@@ -107,6 +107,45 @@ Manifest format (`camelCase` keys):
 
 `cropTop` and `sliceH` are in logical CSS pixels; `stitch` multiplies by `scale` and resolves relative `file` paths against the manifest directory.
 
+## Film a stage
+
+A stage is a set of flat surfaces (screenshots, cards, a floor) filmed by one orbit camera, plus a flat overlay for titles. Every property is a track over time, so `studio stage` renders any frame directly and a film re-renders in seconds.
+
+```bash
+# Review frames at chosen times, as PNGs next to the stage file
+studio stage stage.json --at 0,2.5,6
+
+# The whole film, with a soundtrack; --scale 2 renders a 1080p stage at 4K
+studio stage stage.json --encoder videotoolbox --audio score.wav --scale 2 -o film.mp4
+```
+
+```json
+{
+  "duration_sec": 8,
+  "camera": { "target": [0, 0, 0], "distance": [[0, 2.6], [5, 12]], "elevation_deg": 60, "aperture": 0.04 },
+  "pool": { "radius": 6 },
+  "surfaces": [
+    { "name": "floor", "size": [80, 80], "position": [0, -0.02, 0], "rotation_deg": [-90, 0, 0], "color": "#f4f4f5", "pool": { "dim": 0.03 } },
+    { "name": "page", "size": [14.4, 9], "position": [0, 0, 0], "rotation_deg": [-90, 0, 0],
+      "corner_radius": 0.18, "edge": { "color": "#dddddd", "width": 0.026 },
+      "textures": [
+        { "src": "page.en.png" },
+        { "from": 3, "src": "page.ar.png", "wipe": { "duration_sec": 1.4, "from": "right", "caret": { "color": "#ff5a36", "width": 0.03, "glow": 0.2, "glow_radius": 0.26 } } }
+      ] }
+  ],
+  "overlay": [
+    { "type": "text", "text": "Every language.", "center": [960, 540], "font": { "family": "Georgia", "size": 92, "color": "#111111" },
+      "rise": { "at": 6, "offset": 22, "blur": 6 }, "stagger": 0.2 }
+  ]
+}
+```
+
+- **Tracks.** Any number field that changes over time takes a constant (`2.6`) or keys (`[[0, 2.6], [5, 12]]`), eased in and out between keys.
+- **Camera.** It orbits `target` (Y up): elevation 90 looks straight down, azimuth 0 looks toward -Z, and the vertical field of view is `2·atan(10.125 / focal_mm)`. A point at view depth `z` blurs by `aperture · height · |z − distance| / z` pixels, capped at `max_blur_px`.
+- **Surfaces.** A surface lies in its local XY plane; `rotation_deg: [-90, 0, 0]` lays it on the floor. It is a `color` or a list of `textures` shown from their `from` time. A texture can `wipe` in over the previous one, and can carry a sharper `detail` image for one region, used only while the camera is within `max_distance`. `corner_radius`, `edge`, `feather` (a soft edge, for shadows) and `opacity` shape it; `pool` darkens it away from the stage's light pool, which follows the camera target.
+- **Overlay.** `rect`, `image` and `text` elements in stage pixels, drawn over the finished picture (no vignette or grain) and blended in sRGB like CSS. Text rises in word by word (`rise`, `stagger`, `order`), with an optional `marker` dot and an `underline` that draws in. `fonts` adds TTF or OTF files to the system fonts.
+- **Finish.** `--tone neutral` (the default) keeps colors exact; `--tone film` adds the photographic highlight shoulder. `--vignette` and `--grain` set the rest.
+
 ## Workspace architecture
 
 ```mermaid
@@ -115,18 +154,21 @@ flowchart LR
     device --> chrome[understudy-build-chrome]
     device --> lens[understudy-build-lens]
     optics --> lens
+    stage[understudy-build-stage] --> lens
     optics --> qc[understudy-build-qc]
     chrome --> cli[studio CLI]
     lens --> cli
+    stage --> cli
     qc --> cli
 ```
 
 - `understudy-build-device` (`crates/device`): hardware geometry in millimetres and logical points, cutout specs, and deterministic 2D SVG generation (`DeviceId`, `DeviceSpec`).
 - `understudy-build-optics` (`crates/optics`): pure-math camera solver (`full_fill_distance`, `level_pitch`, frustum aim clamping), 35mm-equivalent Circle of Confusion, photo recipes, and `ShotList` timeline evaluation.
 - `understudy-build-chrome` (`crates/chrome`): 2x slice stitching (`stitch_slices`), SVG-to-RGBA synthetic macOS/Safari chrome (`render_browser_chrome`), and 2D device-frame compositing (`render_device_frame`).
-- `understudy-build-lens` (`crates/lens`): headless `wgpu` renderer (single-target scene pass with packed signed CoC, single-pass shared-memory compute mipmaps, half-resolution trig-free optical bokeh DoF, and fused film-finish + BT.709 `YUV420p`/`NV12` compute packer with a 4-slot staging ring).
+- `understudy-build-stage` (`crates/stage`): the stage format, keyed tracks, the orbit camera, per-frame evaluation (`Stage::frame`), and image, SVG and text rasterization with a shared font database.
+- `understudy-build-lens` (`crates/lens`): headless `wgpu` renderer. Two scene passes, the ray-marched laptop (`LensEngine`) and the raster stage (`StageEngine`), feed one shared post chain: single-pass shared-memory compute mipmaps, half-resolution trig-free optical bokeh DoF, and fused film-finish + BT.709 `YUV420p`/`NV12` compute packer with a 4-slot staging ring.
 - `understudy-build-qc` (`crates/qc`): border screen-fill checks, luminance contrast checks, contact sheets, and single-decode `ffmpeg` `signalstats`/`tblend` video verification.
-- `understudy-build-studio` (`crates/cli`): `studio` binary wiring all five crates together.
+- `understudy-build-studio` (`crates/cli`): `studio` binary wiring all six crates together.
 
 ## Shot list contract
 

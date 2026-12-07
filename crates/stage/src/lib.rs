@@ -1,0 +1,862 @@
+//! A stage is a set of flat surfaces (screenshots, cards, floors) filmed by one orbit camera,
+//! with an optional flat overlay drawn over the picture. Every property is a [`Track`] over time,
+//! so a film is a pure function of `t`: [`Stage::frame`] returns what the renderer draws for any
+//! frame, with no state carried between frames.
+
+mod overlay;
+mod raster;
+mod track;
+
+use std::path::{Path, PathBuf};
+
+use image::RgbaImage;
+use serde::Deserialize;
+use thiserror::Error;
+
+pub use overlay::{
+    Font, Marker, Overlay, Rise, Side, Sprite, SpritePaint, Text, Underline, WordOrder,
+};
+pub use track::{Track, ease_in_out_cubic};
+
+use overlay::{Prepare, Prepared};
+use raster::Raster;
+
+#[derive(Debug, Error)]
+pub enum StageError {
+    #[error("invalid render dimensions {width}x{height} (must be at least 64x64)")]
+    InvalidDimensions { width: u32, height: u32 },
+    #[error("invalid frame rate {0} (must be between 1 and 240)")]
+    InvalidFps(u32),
+    #[error("invalid duration {0}s (must be > 0)")]
+    InvalidDuration(f32),
+    #[error("{track} has no keys")]
+    EmptyTrack { track: String },
+    #[error("{track}: key {index} does not come after the key before it")]
+    UnorderedKeys { track: String, index: usize },
+    #[error("surface '{surface}': textures must start at 0 and rise strictly")]
+    UnorderedTextures { surface: String },
+    #[error("surface '{surface}': {problem}")]
+    InvalidSurface { surface: String, problem: String },
+    #[error("overlay {index}: {problem}")]
+    InvalidOverlay { index: usize, problem: String },
+    #[error("invalid color '{0}' (expected #rrggbb)")]
+    InvalidColor(String),
+    #[error("{path}: {source}")]
+    Texture {
+        path: PathBuf,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// An sRGB `#rrggbb` color.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color(pub [u8; 3]);
+
+impl Color {
+    pub fn linear(self) -> [f32; 3] {
+        self.0.map(|c| (c as f32 / 255.0).powf(2.2))
+    }
+
+    pub fn hex(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.0[0], self.0[1], self.0[2])
+    }
+}
+
+impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        parse_hex(&s).ok_or_else(|| serde::de::Error::custom(StageError::InvalidColor(s)))
+    }
+}
+
+fn parse_hex(s: &str) -> Option<Color> {
+    let hex = s.strip_prefix('#').filter(|h| h.len() == 6)?;
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some(Color([byte(0)?, byte(2)?, byte(4)?]))
+}
+
+/// The default backdrop.
+const WHITE: Color = Color([0xff, 0xff, 0xff]);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stage {
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    pub duration_sec: f32,
+    /// What the camera sees past every surface.
+    #[serde(default = "default_background")]
+    pub background: Color,
+    pub camera: OrbitCamera,
+    /// A pool of light around the camera target; surfaces with `pool` darken outside it.
+    #[serde(default)]
+    pub pool: Option<Pool>,
+    pub surfaces: Vec<Surface>,
+    /// TTF or OTF files for SVG textures and overlay text, besides the system fonts.
+    #[serde(default)]
+    pub fonts: Vec<PathBuf>,
+    /// Drawn over the picture in screen space, in order, in stage pixels.
+    #[serde(default)]
+    pub overlay: Vec<Overlay>,
+    /// Output pixels per stage pixel, set by [`Stage::scale`].
+    #[serde(skip, default = "unit")]
+    px_scale: f32,
+}
+
+fn default_width() -> u32 {
+    1920
+}
+fn default_height() -> u32 {
+    1080
+}
+fn default_fps() -> u32 {
+    24
+}
+fn default_background() -> Color {
+    WHITE
+}
+fn unit() -> f32 {
+    1.0
+}
+
+/// A camera circling `target`, Y up. Elevation 0 looks level, 90 looks straight down;
+/// azimuth 0 looks toward -Z. Roll turns the image around the view axis.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OrbitCamera {
+    pub target: [Track; 3],
+    pub distance: Track,
+    pub elevation_deg: Track,
+    #[serde(default)]
+    pub azimuth_deg: Track,
+    #[serde(default)]
+    pub roll_deg: Track,
+    /// 35 mm equivalent focal length; the vertical field of view is `2·atan(10.125 / focal)`.
+    #[serde(default = "default_focal")]
+    pub focal_mm: Track,
+    /// Blur strength. A point at view depth `z` blurs by `aperture · height · |z − focus| / z`
+    /// pixels, focusing on the target.
+    #[serde(default)]
+    pub aperture: Track,
+    /// Cap on the blur radius, in pixels at the render height.
+    #[serde(default = "default_max_blur")]
+    pub max_blur_px: f32,
+}
+
+fn default_focal() -> Track {
+    Track::Const(35.0)
+}
+fn default_max_blur() -> f32 {
+    24.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Pool {
+    /// World units.
+    pub radius: Track,
+}
+
+/// A flat rectangle. Unrotated, it lies in the XY plane facing +Z with its texture upright;
+/// `rotation_deg` turns it in X, then Y, then Z order (`[-90, 0, 0]` lays it on the floor with
+/// its top edge toward -Z). Lengths are in world units.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Surface {
+    pub name: String,
+    /// Width and height.
+    pub size: [f32; 2],
+    pub position: [Track; 3],
+    #[serde(default)]
+    pub rotation_deg: [f32; 3],
+    #[serde(default = "default_opacity")]
+    pub opacity: Track,
+    #[serde(default)]
+    pub corner_radius: f32,
+    /// Width of a soft edge; 0 keeps the edge crisp (antialiased).
+    #[serde(default)]
+    pub feather: Track,
+    /// A hairline just inside the edge.
+    #[serde(default)]
+    pub edge: Option<Edge>,
+    /// How much this surface darkens outside the stage's light pool.
+    #[serde(default)]
+    pub pool: Option<PoolResponse>,
+    #[serde(flatten)]
+    pub fill: Fill,
+}
+
+fn default_opacity() -> Track {
+    Track::Const(1.0)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Edge {
+    pub color: Color,
+    pub width: f32,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct PoolResponse {
+    /// Darkening far from the pool, e.g. 0.05.
+    pub dim: f32,
+    /// Multiplies the pool radius for this surface.
+    #[serde(default = "unit")]
+    pub spread: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Fill {
+    Color {
+        color: Color,
+    },
+    /// Images shown one after another: each starts at `from` seconds and shows until the next.
+    Textures {
+        textures: Vec<Variant>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Variant {
+    #[serde(default)]
+    pub from: f32,
+    /// A PNG or JPEG, or an SVG rasterized at `svg_scale` times its own size.
+    pub src: PathBuf,
+    /// Reveal this image over the previous one instead of cutting to it.
+    #[serde(default)]
+    pub wipe: Option<Wipe>,
+    /// A sharper image of one region, used while the camera is close.
+    #[serde(default)]
+    pub detail: Option<Detail>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Wipe {
+    pub duration_sec: f32,
+    /// The side the new image enters from.
+    #[serde(default)]
+    pub from: Side,
+    /// A colored line riding the boundary.
+    #[serde(default)]
+    pub caret: Option<Caret>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Caret {
+    pub color: Color,
+    pub width: f32,
+    /// Strength of the soft glow around the line (0 = none).
+    #[serde(default)]
+    pub glow: f32,
+    #[serde(default)]
+    pub glow_radius: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Detail {
+    pub src: PathBuf,
+    /// `[left, top, right, bottom]` as fractions of the surface, from its top-left corner.
+    pub rect: [f32; 4],
+    /// Used only while the camera is at most this far from its target, and never mid-wipe.
+    pub max_distance: f32,
+}
+
+/// Everything the renderer draws for one frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub index: u32,
+    pub time: f32,
+    pub view: View,
+    pub quads: Vec<Quad>,
+    pub sprites: Vec<Sprite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    pub position: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub tan_half_vfov: f32,
+    pub aspect: f32,
+    pub near: f32,
+    pub far: f32,
+    /// View depth in focus (the camera's distance to its target).
+    pub focus: f32,
+    /// Signed blur in pixels is `(z − focus) / z · coc_scale`, clamped to `max_blur_px`.
+    pub coc_scale: f32,
+    pub max_blur_px: f32,
+    /// The light pool's center and radius.
+    pub pool: Option<([f32; 3], f32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quad {
+    pub surface: usize,
+    pub paint: Paint,
+    pub center: [f32; 3],
+    /// From the center to the right edge.
+    pub half_u: [f32; 3],
+    /// From the center to the top edge.
+    pub half_v: [f32; 3],
+    pub opacity: f32,
+    pub corner_radius: f32,
+    pub feather: f32,
+    /// Linear color and width.
+    pub edge: Option<([f32; 3], f32)>,
+    /// Dim and spread.
+    pub pool: Option<(f32, f32)>,
+    pub wipe: Option<WipeState>,
+    /// The detail patch's rect, when it is in use this frame.
+    pub detail: Option<[f32; 4]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Paint {
+    /// Linear RGB.
+    Color([f32; 3]),
+    /// Index into [`Assets::bindings`].
+    Texture(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WipeState {
+    /// Horizontal position of the boundary, 0 at the left edge and 1 at the right.
+    pub boundary: f32,
+    /// The side showing the new image.
+    pub from: Side,
+    /// Linear color, width, glow and glow radius.
+    pub caret: Option<([f32; 3], f32, f32, f32)>,
+}
+
+/// Images a textured draw samples: the previous image (for wipes), the current one, and an
+/// optional detail patch. Each is an index into [`Assets::images`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Binding {
+    pub previous: usize,
+    pub current: usize,
+    pub detail: Option<usize>,
+}
+
+/// Decoded images and the layout of everything that uses them.
+pub struct Assets {
+    pub images: Vec<RgbaImage>,
+    pub bindings: Vec<Binding>,
+    /// `slots[surface][variant]` indexes `bindings`.
+    slots: Vec<Vec<usize>>,
+    overlay: Vec<Prepared>,
+}
+
+impl Assets {
+    /// The most overlay sprites any frame can draw.
+    pub fn max_sprites(&self) -> usize {
+        self.overlay.iter().map(Prepared::max_sprites).sum()
+    }
+}
+
+impl Stage {
+    pub fn load(path: &Path) -> Result<Self, StageError> {
+        let stage: Self = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        stage.validate()?;
+        Ok(stage)
+    }
+
+    /// Renders at `factor` times the stage's size: pixels, blur and the overlay grow with it.
+    pub fn scale(&mut self, factor: f32) {
+        self.width = (self.width as f32 * factor).round() as u32;
+        self.height = (self.height as f32 * factor).round() as u32;
+        self.camera.max_blur_px *= factor;
+        self.px_scale *= factor;
+    }
+
+    pub fn validate(&self) -> Result<(), StageError> {
+        if self.width < 64 || self.height < 64 {
+            return Err(StageError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if !(1..=240).contains(&self.fps) {
+            return Err(StageError::InvalidFps(self.fps));
+        }
+        if self.duration_sec.is_nan() || self.duration_sec <= 0.0 {
+            return Err(StageError::InvalidDuration(self.duration_sec));
+        }
+        let c = &self.camera;
+        let mut tracks: Vec<(String, &Track)> = vec![
+            ("camera.target[0]".into(), &c.target[0]),
+            ("camera.target[1]".into(), &c.target[1]),
+            ("camera.target[2]".into(), &c.target[2]),
+            ("camera.distance".into(), &c.distance),
+            ("camera.elevation_deg".into(), &c.elevation_deg),
+            ("camera.azimuth_deg".into(), &c.azimuth_deg),
+            ("camera.roll_deg".into(), &c.roll_deg),
+            ("camera.focal_mm".into(), &c.focal_mm),
+            ("camera.aperture".into(), &c.aperture),
+        ];
+        if let Some(pool) = &self.pool {
+            tracks.push(("pool.radius".into(), &pool.radius));
+        }
+        for s in &self.surfaces {
+            let invalid = |problem: &str| StageError::InvalidSurface {
+                surface: s.name.clone(),
+                problem: problem.to_string(),
+            };
+            if s.size.iter().any(|v| v.is_nan() || *v <= 0.0) {
+                return Err(invalid("size must be positive"));
+            }
+            if s.corner_radius < 0.0 || s.corner_radius * 2.0 > s.size[0].min(s.size[1]) {
+                return Err(invalid("corner_radius must fit the surface"));
+            }
+            if let Fill::Textures { textures } = &s.fill {
+                let starts_at_zero = textures.first().is_some_and(|v| v.from == 0.0);
+                if !starts_at_zero || textures.windows(2).any(|w| w[1].from <= w[0].from) {
+                    return Err(StageError::UnorderedTextures {
+                        surface: s.name.clone(),
+                    });
+                }
+                for v in textures {
+                    if v.wipe
+                        .is_some_and(|w| w.duration_sec.is_nan() || w.duration_sec <= 0.0)
+                    {
+                        return Err(invalid("wipe duration must be positive"));
+                    }
+                    if let Some(d) = &v.detail {
+                        let [l, t, r, b] = d.rect;
+                        if !(0.0 <= l && l < r && r <= 1.0 && 0.0 <= t && t < b && b <= 1.0) {
+                            return Err(invalid("detail rect must lie inside the surface"));
+                        }
+                    }
+                }
+            }
+            for (axis, track) in s.position.iter().enumerate() {
+                tracks.push((format!("surface '{}'.position[{axis}]", s.name), track));
+            }
+            tracks.push((format!("surface '{}'.opacity", s.name), &s.opacity));
+            tracks.push((format!("surface '{}'.feather", s.name), &s.feather));
+        }
+        for (i, o) in self.overlay.iter().enumerate() {
+            if let Overlay::Text(text) = o
+                && text.text.split_whitespace().next().is_none()
+            {
+                return Err(StageError::InvalidOverlay {
+                    index: i,
+                    problem: "text has no words".into(),
+                });
+            }
+            tracks.push((format!("overlay[{i}].opacity"), o.opacity()));
+        }
+        for (name, track) in tracks {
+            if track.is_empty() {
+                return Err(StageError::EmptyTrack { track: name });
+            }
+            if let Some(index) = track.unordered_key() {
+                return Err(StageError::UnorderedKeys { track: name, index });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn total_frames(&self) -> u32 {
+        (self.duration_sec * self.fps as f32).round() as u32
+    }
+
+    /// Decodes every distinct image once (in parallel), rasterizes SVGs (surface SVGs at
+    /// `svg_scale` times their size) and lays out the overlay. Relative paths resolve against
+    /// `base`.
+    pub fn prepare(&self, base: &Path, svg_scale: f32) -> Result<Assets, StageError> {
+        let raster = Raster::new(base, &self.fonts)?;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut index_of = |path: PathBuf| {
+            paths.iter().position(|p| *p == path).unwrap_or_else(|| {
+                paths.push(path);
+                paths.len() - 1
+            })
+        };
+        let mut bindings = Vec::new();
+        let slots = self
+            .surfaces
+            .iter()
+            .map(|surface| match &surface.fill {
+                Fill::Color { .. } => Vec::new(),
+                Fill::Textures { textures } => {
+                    let mut previous = None;
+                    textures
+                        .iter()
+                        .map(|v| {
+                            let current = index_of(base.join(&v.src));
+                            bindings.push(Binding {
+                                previous: previous.unwrap_or(current),
+                                current,
+                                detail: v.detail.as_ref().map(|d| index_of(base.join(&d.src))),
+                            });
+                            previous = Some(current);
+                            bindings.len() - 1
+                        })
+                        .collect()
+                }
+            })
+            .collect();
+
+        let mut images = decode_all(&raster, &paths, svg_scale)?;
+        let prepare = Prepare {
+            raster: &raster,
+            base,
+            scale: self.px_scale,
+            width: self.width as f32 / self.px_scale,
+        };
+        let overlay = self
+            .overlay
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                o.prepare(&prepare, &mut images)
+                    .map_err(|e| StageError::InvalidOverlay {
+                        index: i,
+                        problem: e.to_string(),
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Assets {
+            images,
+            bindings,
+            slots,
+            overlay,
+        })
+    }
+
+    pub fn frame(&self, index: u32, assets: &Assets) -> Frame {
+        let t = index as f32 / self.fps as f32;
+        let view = self.view_at(t);
+        let quads = self
+            .surfaces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| self.quad(i, s, t, &view, assets))
+            .collect();
+        let mut sprites = Vec::new();
+        for item in &assets.overlay {
+            item.sprites(t, self.px_scale, &mut sprites);
+        }
+        Frame {
+            index,
+            time: t,
+            view,
+            quads,
+            sprites,
+        }
+    }
+
+    fn quad(&self, i: usize, s: &Surface, t: f32, view: &View, assets: &Assets) -> Quad {
+        let (paint, wipe, detail) = match &s.fill {
+            Fill::Color { color } => (Paint::Color(color.linear()), None, None),
+            Fill::Textures { textures } => {
+                let shown = textures.partition_point(|v| v.from <= t).saturating_sub(1);
+                let variant = &textures[shown];
+                let wipe = variant.wipe.and_then(|w| {
+                    let k = (t - variant.from) / w.duration_sec;
+                    (k < 1.0).then(|| {
+                        let k = ease_in_out_cubic(k);
+                        WipeState {
+                            boundary: match w.from {
+                                Side::Right => 1.0 - k,
+                                Side::Left => k,
+                            },
+                            from: w.from,
+                            caret: w
+                                .caret
+                                .map(|c| (c.color.linear(), c.width, c.glow, c.glow_radius)),
+                        }
+                    })
+                });
+                let detail = variant
+                    .detail
+                    .as_ref()
+                    .filter(|d| wipe.is_none() && view.focus <= d.max_distance)
+                    .map(|d| d.rect);
+                (Paint::Texture(assets.slots[i][shown]), wipe, detail)
+            }
+        };
+        let r = rotation(s.rotation_deg);
+        Quad {
+            surface: i,
+            paint,
+            center: s.position.clone().map(|p| p.at(t)),
+            half_u: scale(r[0], s.size[0] / 2.0),
+            half_v: scale(r[1], s.size[1] / 2.0),
+            opacity: s.opacity.at(t).clamp(0.0, 1.0),
+            corner_radius: s.corner_radius,
+            feather: s.feather.at(t).max(0.0),
+            edge: s.edge.map(|e| (e.color.linear(), e.width)),
+            pool: s.pool.map(|p| (p.dim, p.spread)),
+            wipe,
+            detail,
+        }
+    }
+
+    pub fn view_at(&self, t: f32) -> View {
+        let c = &self.camera;
+        let target = c.target.clone().map(|v| v.at(t));
+        let distance = c.distance.at(t).max(1e-3);
+        let el = c.elevation_deg.at(t).to_radians();
+        let az = c.azimuth_deg.at(t).to_radians();
+        let roll = c.roll_deg.at(t).to_radians();
+
+        let offset = [
+            distance * el.cos() * az.sin(),
+            distance * el.sin(),
+            distance * el.cos() * az.cos(),
+        ];
+        let position = add(target, offset);
+        let forward = normalize(scale(offset, -1.0));
+        let right0 = normalize(cross(forward, [0.0, 1.0, 0.0]));
+        let up0 = cross(right0, forward);
+        let (sin_r, cos_r) = roll.sin_cos();
+        let right = add(scale(right0, cos_r), scale(up0, sin_r));
+        let up = add(scale(right0, -sin_r), scale(up0, cos_r));
+
+        View {
+            position,
+            right,
+            up,
+            forward,
+            tan_half_vfov: 10.125 / c.focal_mm.at(t).max(1.0),
+            aspect: self.width as f32 / self.height as f32,
+            near: (distance * 0.05).max(0.02),
+            far: distance * 6.0 + 60.0,
+            focus: distance,
+            coc_scale: c.aperture.at(t).max(0.0) * self.height as f32,
+            max_blur_px: c.max_blur_px,
+            pool: self
+                .pool
+                .as_ref()
+                .map(|p| (target, p.radius.at(t).max(1e-3))),
+        }
+    }
+}
+
+fn decode_all(
+    raster: &Raster,
+    paths: &[PathBuf],
+    svg_scale: f32,
+) -> Result<Vec<RgbaImage>, StageError> {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = paths.len().div_ceil(workers).max(1);
+    let decoded: Vec<Result<RgbaImage, StageError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(chunk)
+            .map(|batch| {
+                scope.spawn(move || {
+                    batch
+                        .iter()
+                        .map(|path| {
+                            raster
+                                .file(path, svg_scale)
+                                .map_err(|source| StageError::Texture {
+                                    path: path.clone(),
+                                    source,
+                                })
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("texture decode thread panicked"))
+            .collect()
+    });
+    decoded.into_iter().collect()
+}
+
+/// Columns of `Rx · Ry · Rz`: where the local X, Y and Z axes point after the rotation.
+fn rotation(deg: [f32; 3]) -> [[f32; 3]; 3] {
+    let [(sx, cx), (sy, cy), (sz, cz)] = deg.map(|d| d.to_radians().sin_cos());
+    [
+        [cy * cz, cx * sz + sx * sy * cz, sx * sz - cx * sy * cz],
+        [-cy * sz, cx * cz - sx * sy * sz, sx * cz + cx * sy * sz],
+        [sy, -sx * cy, cx * cy],
+    ]
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    a.map(|v| v * s)
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn normalize(a: [f32; 3]) -> [f32; 3] {
+    scale(a, 1.0 / dot(a, a).sqrt().max(1e-12))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage(json: &str) -> Stage {
+        let stage: Stage = serde_json::from_str(json).unwrap();
+        stage.validate().unwrap();
+        stage
+    }
+
+    const TWO_PAGES: &str = r##"{
+        "duration_sec": 4,
+        "camera": {
+            "target": [[[0, 0], [2, 3]], 0, 0],
+            "distance": 5, "elevation_deg": 60, "aperture": 0.02
+        },
+        "surfaces": [
+            { "name": "floor", "size": [40, 40], "position": [0, -0.01, 0],
+              "rotation_deg": [-90, 0, 0], "color": "#ffffff" },
+            { "name": "page", "size": [14.4, 9], "position": [0, 0, 0],
+              "rotation_deg": [-90, 0, 0],
+              "textures": [
+                { "src": "en.png", "detail": { "src": "en.4x.png", "rect": [0, 0, 0.2, 0.6], "max_distance": 4 } },
+                { "from": 2.5, "src": "ar.png", "wipe": { "duration_sec": 1, "from": "right" } }
+              ] }
+        ]
+    }"##;
+
+    /// Assets with no pixels, for tests of frame logic: binding `b` is variant `b` of the page.
+    fn assets() -> Assets {
+        Assets {
+            images: Vec::new(),
+            bindings: Vec::new(),
+            slots: vec![vec![], vec![0, 1]],
+            overlay: Vec::new(),
+        }
+    }
+
+    fn project(view: &View, p: [f32; 3]) -> (f32, f32, f32) {
+        let d = [
+            p[0] - view.position[0],
+            p[1] - view.position[1],
+            p[2] - view.position[2],
+        ];
+        let z = dot(d, view.forward);
+        (
+            dot(d, view.right) / z / (view.tan_half_vfov * view.aspect),
+            dot(d, view.up) / z / view.tan_half_vfov,
+            z,
+        )
+    }
+
+    #[test]
+    fn camera_looks_at_its_target_from_the_orbit_position() {
+        let s = stage(TWO_PAGES);
+        let view = s.view_at(2.0);
+        let (x, y, z) = project(&view, [3.0, 0.0, 0.0]);
+        assert!(
+            x.abs() < 1e-5 && y.abs() < 1e-5,
+            "target projects to the center"
+        );
+        assert!((z - 5.0).abs() < 1e-4, "target sits at the focus distance");
+        assert!((view.position[1] - 5.0 * 60f32.to_radians().sin()).abs() < 1e-5);
+        let (x_right, ..) = project(&view, [4.0, 0.0, 0.0]);
+        assert!(x_right > 0.0, "+X appears right of center at azimuth 0");
+        let (_, y_far, _) = project(&view, [3.0, 0.0, -1.0]);
+        assert!(y_far > 0.0, "-Z appears above center when looking down");
+    }
+
+    #[test]
+    fn positive_roll_moves_points_right_of_center_below_it() {
+        let mut s = stage(TWO_PAGES);
+        s.camera.roll_deg = Track::Const(90.0);
+        let view = s.view_at(2.0);
+        let (x, y, _) = project(&view, [4.0, 0.0, 0.0]);
+        assert!(
+            x.abs() < 1e-4 && y < 0.0,
+            "a point right of center rolls below it: ({x}, {y})"
+        );
+    }
+
+    #[test]
+    fn a_floor_surface_lays_its_top_edge_toward_negative_z() {
+        let s = stage(TWO_PAGES);
+        let quad = s.frame(0, &assets()).quads[1];
+        assert!((quad.half_u[0] - 7.2).abs() < 1e-5);
+        assert!(quad.half_v[1].abs() < 1e-5 && (quad.half_v[2] + 4.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shows_each_texture_from_its_start_time() {
+        let s = stage(TWO_PAGES);
+        let a = assets();
+        let at = |frame| s.frame(frame, &a).quads[1].paint;
+        assert_eq!(at(0), Paint::Texture(0));
+        assert_eq!(at(59), Paint::Texture(0));
+        assert_eq!(at(60), Paint::Texture(1));
+        assert_eq!(s.frame(0, &a).quads[0].paint, Paint::Color(WHITE.linear()));
+    }
+
+    #[test]
+    fn a_wipe_moves_its_boundary_from_the_entry_side_then_ends() {
+        let s = stage(TWO_PAGES);
+        let a = assets();
+        let wipe = |frame| s.frame(frame, &a).quads[1].wipe;
+        let start = wipe(60).expect("wiping at 2.5s");
+        assert_eq!((start.boundary, start.from), (1.0, Side::Right));
+        let mid = wipe(72).expect("wiping at 3s");
+        assert!((mid.boundary - 0.5).abs() < 1e-5, "halfway at half time");
+        assert_eq!(wipe(84), None, "done after 1s");
+    }
+
+    #[test]
+    fn detail_is_used_only_close_up() {
+        let mut s = stage(TWO_PAGES);
+        let a = assets();
+        s.camera.distance = Track::Const(3.0);
+        assert_eq!(s.frame(0, &a).quads[1].detail, Some([0.0, 0.0, 0.2, 0.6]));
+        s.camera.distance = Track::Const(6.0);
+        assert_eq!(s.frame(0, &a).quads[1].detail, None);
+    }
+
+    #[test]
+    fn scaling_grows_pixels_blur_and_overlay() {
+        let mut s = stage(TWO_PAGES);
+        s.scale(2.0);
+        assert_eq!((s.width, s.height), (3840, 2160));
+        assert_eq!(s.camera.max_blur_px, 48.0);
+        assert_eq!(s.px_scale, 2.0);
+        assert!((s.view_at(0.0).coc_scale - 0.02 * 2160.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rejects_keys_out_of_order_textures_not_starting_at_zero_and_bad_details() {
+        let unordered = TWO_PAGES.replace("[[0, 0], [2, 3]]", "[[2, 0], [1, 3]]");
+        let s: Stage = serde_json::from_str(&unordered).unwrap();
+        assert!(matches!(
+            s.validate(),
+            Err(StageError::UnorderedKeys { index: 1, .. })
+        ));
+
+        let late = TWO_PAGES.replace(r#"{ "src": "en.png","#, r#"{ "from": 1, "src": "en.png","#);
+        let s: Stage = serde_json::from_str(&late).unwrap();
+        assert!(matches!(
+            s.validate(),
+            Err(StageError::UnorderedTextures { .. })
+        ));
+
+        let outside = TWO_PAGES.replace("[0, 0, 0.2, 0.6]", "[0, 0, 1.2, 0.6]");
+        let s: Stage = serde_json::from_str(&outside).unwrap();
+        assert!(matches!(
+            s.validate(),
+            Err(StageError::InvalidSurface { .. })
+        ));
+    }
+}

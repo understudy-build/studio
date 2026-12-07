@@ -1,0 +1,15 @@
+[package]
+name = "understudy-build-stage"
+description = "Declarative multi-surface 3D sets: keyed tracks, orbit camera, texture schedules, and per-frame evaluation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+resvg.workspace = true

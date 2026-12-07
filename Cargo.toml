@@ -5,6 +5,7 @@ members = [
   "crates/optics",
   "crates/chrome",
   "crates/lens",
+  "crates/stage",
   "crates/qc",
   "crates/cli",
 ]
@@ -32,6 +33,7 @@ understudy-build-optics = { path = "crates/optics" }
 understudy-build-chrome = { path = "crates/chrome" }
 understudy-build-lens = { path = "crates/lens" }
 understudy-build-qc = { path = "crates/qc" }
+understudy-build-stage = { path = "crates/stage" }
 
 [profile.release]
 lto = "thin"

@@ -22,3 +22,4 @@ understudy-build-device.workspace = true
 understudy-build-lens.workspace = true
 understudy-build-optics.workspace = true
 understudy-build-qc.workspace = true
+understudy-build-stage.workspace = true
