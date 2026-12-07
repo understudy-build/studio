@@ -1,5 +1,13 @@
+//! Composable CLI for capturing, framing, photographing, filming, and verifying software visuals.
+
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI binary writes user-facing output and progress to stdout and stderr"
+)]
+
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -71,8 +79,8 @@ enum CliTheme {
 impl From<CliTheme> for ThemeMode {
     fn from(v: CliTheme) -> Self {
         match v {
-            CliTheme::Dark => ThemeMode::Dark,
-            CliTheme::Light => ThemeMode::Light,
+            CliTheme::Dark => Self::Dark,
+            CliTheme::Light => Self::Light,
         }
     }
 }
@@ -80,8 +88,8 @@ impl From<CliTheme> for ThemeMode {
 impl From<CliTheme> for ChromeTheme {
     fn from(v: CliTheme) -> Self {
         match v {
-            CliTheme::Dark => ChromeTheme::Dark,
-            CliTheme::Light => ChromeTheme::Light,
+            CliTheme::Dark => Self::Dark,
+            CliTheme::Light => Self::Light,
         }
     }
 }
@@ -95,8 +103,8 @@ enum CliFit {
 impl From<CliFit> for MediaFit {
     fn from(v: CliFit) -> Self {
         match v {
-            CliFit::Cover => MediaFit::Cover,
-            CliFit::Contain => MediaFit::Contain,
+            CliFit::Cover => Self::Cover,
+            CliFit::Contain => Self::Contain,
         }
     }
 }
@@ -126,7 +134,7 @@ enum CliPreset {
 }
 
 impl CliPreset {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Ultrafast => "ultrafast",
             Self::Superfast => "superfast",
@@ -147,8 +155,8 @@ enum CliFinish {
 impl From<CliFinish> for ChassisFinish {
     fn from(v: CliFinish) -> Self {
         match v {
-            CliFinish::SpaceBlack => ChassisFinish::SpaceBlack,
-            CliFinish::Silver => ChassisFinish::Silver,
+            CliFinish::SpaceBlack => Self::SpaceBlack,
+            CliFinish::Silver => Self::Silver,
         }
     }
 }
@@ -167,13 +175,13 @@ enum CliRecipe {
 impl From<CliRecipe> for PhotoRecipe {
     fn from(v: CliRecipe) -> Self {
         match v {
-            CliRecipe::StraightOn => PhotoRecipe::StraightOn,
-            CliRecipe::LowCloseup => PhotoRecipe::LowCloseup,
-            CliRecipe::TextMacro => PhotoRecipe::TextMacro,
-            CliRecipe::EdgeMacro => PhotoRecipe::EdgeMacro,
-            CliRecipe::SquareShallow => PhotoRecipe::SquareShallow,
-            CliRecipe::DeskThreeQuarter => PhotoRecipe::DeskThreeQuarter,
-            CliRecipe::FullDevice => PhotoRecipe::FullDevice,
+            CliRecipe::StraightOn => Self::StraightOn,
+            CliRecipe::LowCloseup => Self::LowCloseup,
+            CliRecipe::TextMacro => Self::TextMacro,
+            CliRecipe::EdgeMacro => Self::EdgeMacro,
+            CliRecipe::SquareShallow => Self::SquareShallow,
+            CliRecipe::DeskThreeQuarter => Self::DeskThreeQuarter,
+            CliRecipe::FullDevice => Self::FullDevice,
         }
     }
 }
@@ -351,17 +359,27 @@ enum Commands {
     },
 }
 
-fn main() {
-    if let Err(err) = run() {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level CLI subcommand argument dispatch"
+)]
 fn run() -> Result<(), CliError> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Devices => cmd_devices(),
+        Commands::Devices => {
+            cmd_devices();
+            Ok(())
+        }
         Commands::Frame {
             device,
             input,
@@ -371,7 +389,16 @@ fn run() -> Result<(), CliError> {
             scale,
             fit,
             bg,
-        } => cmd_frame(device, input, out, svg, padding, scale, fit, bg),
+        } => cmd_frame(
+            &device,
+            input.as_deref(),
+            &out,
+            svg,
+            padding,
+            scale,
+            fit,
+            bg,
+        ),
         Commands::Stitch { manifest, out } => cmd_stitch(&manifest, &out),
         Commands::Validate { shots } => cmd_validate(&shots),
         Commands::Photo {
@@ -402,7 +429,7 @@ fn run() -> Result<(), CliError> {
             no_chrome,
             align_top,
             unclamped,
-        } => cmd_photo(PhotoArgs {
+        } => cmd_photo(&PhotoArgs {
             page,
             hdri,
             desk_tex,
@@ -444,9 +471,9 @@ fn run() -> Result<(), CliError> {
             &shots,
             page,
             hdri,
-            desk_tex,
+            desk_tex.as_deref(),
             &out,
-            frames_dir,
+            frames_dir.as_deref(),
             (width, height),
         ),
         Commands::Render {
@@ -486,7 +513,7 @@ fn run() -> Result<(), CliError> {
             encoder,
             preset,
             crf,
-        } => cmd_stage(StageArgs {
+        } => cmd_stage(&StageArgs {
             stage,
             at,
             frames_dir,
@@ -517,7 +544,7 @@ fn run() -> Result<(), CliError> {
     }
 }
 
-fn cmd_devices() -> Result<(), CliError> {
+fn cmd_devices() {
     println!(
         "{:<20} {:<26} {:<13} {:<15} SCREEN (MM)",
         "ID", "LABEL", "SCREEN (PT)", "PAGE VIEW (PT)"
@@ -537,14 +564,16 @@ fn cmd_devices() -> Result<(), CliError> {
             s.screen_mm.height
         );
     }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors clap Frame subcommand flags directly"
+)]
 fn cmd_frame(
-    device: String,
-    input: Option<PathBuf>,
-    out: PathBuf,
+    device: &str,
+    input: Option<&Path>,
+    out: &Path,
     svg: bool,
     padding: f32,
     scale: f32,
@@ -561,22 +590,22 @@ fn cmd_frame(
         let opts = FrameSvgOptions {
             padding_pt: padding,
             transparent_bg: bg.is_none(),
-            background: bg.unwrap_or_else(|| "#f4f4f5".to_string()),
+            background: bg.unwrap_or_else(|| "#f4f4f5".to_owned()),
             ..Default::default()
         };
-        fs::write(&out, spec.to_svg(&opts))?;
+        fs::write(out, spec.to_svg(&opts))?;
         println!("wrote SVG frame {}", out.display());
         return Ok(());
     }
     let content = match input {
-        Some(p) => Some(image::open(&p)?.to_rgba8()),
+        Some(p) => Some(image::open(p)?.to_rgba8()),
         None => None,
     };
     let opts = DeviceFrameOptions {
         scale,
         padding_pt: padding,
         transparent_bg: bg.is_none(),
-        background: bg.unwrap_or_else(|| "#f4f4f5".to_string()),
+        background: bg.unwrap_or_else(|| "#f4f4f5".to_owned()),
         fit: fit.into(),
     };
     let rendered = render_device_frame(&spec, content.as_ref(), &opts)?;
@@ -672,22 +701,15 @@ struct PhotoArgs {
     unclamped: bool,
 }
 
-fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "applies optional CLI camera overrides on top of photo recipe defaults and renders one frame"
+)]
+fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
     let device_id = args.device.parse::<DeviceId>()?;
     let theme: ThemeMode = args.theme.into();
-    let mut list = if let Some(recipe) = args.recipe {
-        PhotoRecipe::from(recipe).into_shot_list(PhotoRecipeOptions {
-            device: device_id,
-            width: args.width,
-            height: args.height,
-            page_height_pt: args.page_height_pt,
-            domain: args.domain.clone(),
-            theme,
-            include_chrome: !args.no_chrome,
-            scroll_pt: args.scroll,
-        })
-    } else {
-        ShotList {
+    let mut list = args.recipe.map_or_else(
+        || ShotList {
             device: device_id,
             width: args.width,
             height: args.height,
@@ -709,8 +731,8 @@ fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
             page_image: None,
             hdri_path: None,
             shots: vec![ShotSpec {
-                name: "photo".to_string(),
-                move_label: "Still".to_string(),
+                name: "photo".to_owned(),
+                move_label: "Still".to_owned(),
                 duration_sec: 1.0,
                 aim_u: ParamCurve::Const(args.aim_u.unwrap_or(0.0)),
                 aim_v: ParamCurve::Const(args.aim_v.unwrap_or(0.0)),
@@ -728,8 +750,20 @@ fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
                 align_top: args.align_top,
                 clamp_to_screen: !args.unclamped && args.dist_h.is_none(),
             }],
-        }
-    };
+        },
+        |recipe| {
+            PhotoRecipe::from(recipe).into_shot_list(PhotoRecipeOptions {
+                device: device_id,
+                width: args.width,
+                height: args.height,
+                page_height_pt: args.page_height_pt,
+                domain: args.domain.clone(),
+                theme,
+                include_chrome: !args.no_chrome,
+                scroll_pt: args.scroll,
+            })
+        },
+    );
 
     // Apply any explicit CLI overrides on top of the recipe
     if let Some(t) = args.tilt {
@@ -778,7 +812,7 @@ fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
     let tl = Timeline::build(list)?;
     let mut engine = build_engine(
         &tl,
-        EngineAssets {
+        &EngineAssets {
             page_path: &args.page,
             hdri_path: args.hdri.as_deref(),
             desk_path: args.desk_tex.as_deref(),
@@ -796,17 +830,7 @@ fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
     }
     img.save(&args.out)?;
     let leg = check_legibility(&img, theme);
-    if !render_chassis {
-        let fill = check_screen_fill(&img, 0.02);
-        println!(
-            "rendered {}x{} photo -> {} (fill: {}, legibility: {})",
-            img.width(),
-            img.height(),
-            args.out.display(),
-            fill.note,
-            leg.note
-        );
-    } else {
+    if render_chassis {
         println!(
             "rendered {}x{} 3D photo -> {} (dist={:.3}m, focus={:.3}m, legibility: {})",
             img.width(),
@@ -814,6 +838,16 @@ fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
             args.out.display(),
             cam.dist_m,
             cam.focus_dist_m,
+            leg.note
+        );
+    } else {
+        let fill = check_screen_fill(&img, 0.02);
+        println!(
+            "rendered {}x{} photo -> {} (fill: {}, legibility: {})",
+            img.width(),
+            img.height(),
+            args.out.display(),
+            fill.note,
             leg.note
         );
     }
@@ -853,13 +887,13 @@ fn resolve_asset_path(
     )))
 }
 
-fn build_engine(tl: &Timeline, assets: EngineAssets<'_>) -> Result<LensEngine, CliError> {
+fn build_engine(tl: &Timeline, assets: &EngineAssets<'_>) -> Result<LensEngine, CliError> {
     let spec = tl.spec();
     let need_chrome = spec.include_chrome && tl.device().browser_chrome_pt.is_some();
     let domain = spec
         .domain
         .clone()
-        .unwrap_or_else(|| "understudy.build".to_string());
+        .unwrap_or_else(|| "understudy.build".to_owned());
     let chrome_theme = match spec.theme {
         ThemeMode::Dark => ChromeTheme::Dark,
         ThemeMode::Light => ChromeTheme::Light,
@@ -899,13 +933,13 @@ fn build_engine(tl: &Timeline, assets: EngineAssets<'_>) -> Result<LensEngine, C
         let gpu = GpuContext::new();
         let page = page_h
             .join()
-            .map_err(|_| CliError::Usage("page decode thread panicked".to_string()))?;
+            .map_err(|panic| CliError::Usage(format!("page decode thread panicked: {panic:?}")))?;
         let hdri = hdri_h
             .join()
-            .map_err(|_| CliError::Usage("hdri decode thread panicked".to_string()))?;
-        let (desk, chrome) = aux_h
-            .join()
-            .map_err(|_| CliError::Usage("asset decode thread panicked".to_string()))??;
+            .map_err(|panic| CliError::Usage(format!("hdri decode thread panicked: {panic:?}")))?;
+        let (desk, chrome) = aux_h.join().map_err(|panic| {
+            CliError::Usage(format!("asset decode thread panicked: {panic:?}"))
+        })??;
 
         Ok::<_, CliError>((gpu?, page?, hdri?, desk, chrome))
     })?;
@@ -939,9 +973,9 @@ fn cmd_preview(
     shots_path: &Path,
     page_override: Option<PathBuf>,
     hdri_override: Option<PathBuf>,
-    desk_override: Option<PathBuf>,
+    desk_override: Option<&Path>,
     out_sheet: &Path,
-    frames_dir: Option<PathBuf>,
+    frames_dir: Option<&Path>,
     dims: (u32, u32),
 ) -> Result<(), CliError> {
     let t0 = Instant::now();
@@ -952,9 +986,8 @@ fn cmd_preview(
         shots_path,
         "page",
     )?;
-    let hdri_path = match hdri_override {
-        Some(p) => Some(p),
-        None => tl.spec().hdri_path.as_deref().map(|s| {
+    let hdri_path = hdri_override.or_else(|| {
+        tl.spec().hdri_path.as_deref().map(|s| {
             let p = PathBuf::from(s);
             if p.is_absolute() {
                 p
@@ -964,17 +997,17 @@ fn cmd_preview(
                     .unwrap_or_else(|| Path::new("."))
                     .join(p)
             }
-        }),
-    };
+        })
+    });
 
     let render_chassis =
         desk_override.is_some() || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
     let mut engine = build_engine(
         &tl,
-        EngineAssets {
+        &EngineAssets {
             page_path: &page_path,
             hdri_path: hdri_path.as_deref(),
-            desk_path: desk_override.as_deref(),
+            desk_path: desk_override,
             dims,
             render_chassis,
             finish: ChassisFinish::SpaceBlack,
@@ -985,7 +1018,7 @@ fn cmd_preview(
     }
 
     let mut preview_frames: Vec<RgbaImage> = Vec::with_capacity(tl.spans().len() * 2);
-    let mut fill_failures = 0usize;
+    let mut fill_failures = 0_usize;
 
     for span in tl.spans() {
         let start_f = span.start_frame;
@@ -1050,10 +1083,14 @@ struct RenderArgs {
     raw: bool,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates concurrent ffmpeg spawn, GPU engine init, pipelined YUV/RGB streaming, and optional web transcode"
+)]
 fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     if !args.raw && args.out.is_none() {
         return Err(CliError::Usage(
-            "pass either --out <film.mp4> or --raw (streams RGB24 to stdout)".to_string(),
+            "pass either --out <film.mp4> or --raw (streams RGB24 to stdout)".to_owned(),
         ));
     }
     let t0 = Instant::now();
@@ -1064,9 +1101,8 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         &args.shots,
         "page",
     )?;
-    let hdri_path = match args.hdri {
-        Some(p) => Some(p),
-        None => tl.spec().hdri_path.as_deref().map(|s| {
+    let hdri_path = args.hdri.or_else(|| {
+        tl.spec().hdri_path.as_deref().map(|s| {
             let p = PathBuf::from(s);
             if p.is_absolute() {
                 p
@@ -1076,8 +1112,8 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
                     .unwrap_or_else(|| Path::new("."))
                     .join(p)
             }
-        }),
-    };
+        })
+    });
 
     let dims = (tl.spec().width, tl.spec().height);
     let render_chassis =
@@ -1087,7 +1123,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     if args.raw {
         let mut engine = build_engine(
             &tl,
-            EngineAssets {
+            &EngineAssets {
                 page_path: &page_path,
                 hdri_path: hdri_path.as_deref(),
                 desk_path: args.desk_tex.as_deref(),
@@ -1108,7 +1144,11 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         return Ok(());
     }
 
-    let mp4_path = args.out.expect("checked above");
+    let mp4_path = args.out.ok_or_else(|| {
+        CliError::Usage(
+            "pass either --out <film.mp4> or --raw (streams RGB24 to stdout)".to_owned(),
+        )
+    })?;
 
     // Spawn ffmpeg concurrently with asset decode + GPU init so VideoToolbox/x264 session setup
     // overlaps with PNG/HDRI decoding and shader upload.
@@ -1124,7 +1164,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
 
     let mut engine = match build_engine(
         &tl,
-        EngineAssets {
+        &EngineAssets {
             page_path: &page_path,
             hdri_path: hdri_path.as_deref(),
             desk_path: args.desk_tex.as_deref(),
@@ -1135,8 +1175,8 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     ) {
         Ok(e) => e,
         Err(err) => {
-            let _ = ff.kill();
-            let _ = ff.wait();
+            drop(ff.kill());
+            drop(ff.wait());
             return Err(err);
         }
     };
@@ -1150,7 +1190,10 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         })?;
     } else {
         let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
-        let stdin = ff.stdin.take().expect("piped stdin");
+        let stdin = ff
+            .stdin
+            .take()
+            .ok_or_else(|| CliError::Usage("ffmpeg stdin pipe unavailable".to_owned()))?;
         let mut writer = BufWriter::new(stdin);
         for f in 0..total {
             let cam = tl.frame(f)?;
@@ -1229,7 +1272,7 @@ struct Encode {
 }
 
 impl Encode {
-    fn yuv_format(self) -> YuvFormat {
+    const fn yuv_format(self) -> YuvFormat {
         match self.encoder {
             CliEncoder::Videotoolbox => YuvFormat::Nv12,
             CliEncoder::X264 => YuvFormat::Planar420,
@@ -1294,10 +1337,10 @@ fn spawn_ffmpeg(
         ]);
     }
     let audio_arg = audio.map(|a| a.to_string_lossy().into_owned());
-    if let Some(audio) = &audio_arg {
+    if let Some(audio_path) = &audio_arg {
         ff_args.extend_from_slice(&[
             "-i",
-            audio,
+            audio_path,
             "-map",
             "0:v",
             "-map",
@@ -1349,25 +1392,31 @@ fn spawn_ffmpeg(
 
 /// Feeds GPU-packed YUV frames to ffmpeg's stdin from a writer thread, so encoding overlaps
 /// rendering. `render` streams frames into the callback it is handed.
-fn pipe_yuv(
+fn pipe_yuv<R>(
     ff: &mut std::process::Child,
     dims: (u32, u32),
     total: u32,
     t0: Instant,
-    render: impl FnOnce(&mut dyn FnMut(u32, &[u8]) -> Result<(), LensError>) -> Result<(), LensError>,
-) -> Result<(), CliError> {
-    let stdin = ff.stdin.take().expect("piped stdin");
+    render: R,
+) -> Result<(), CliError>
+where
+    R: FnOnce(&mut dyn FnMut(u32, &[u8]) -> Result<(), LensError>) -> Result<(), LensError>,
+{
+    let stdin = ff
+        .stdin
+        .take()
+        .ok_or_else(|| CliError::Usage("ffmpeg stdin pipe unavailable".to_owned()))?;
     let frame_len = (dims.0 * dims.1 * 3 / 2) as usize;
     let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
     let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
     for _ in 0..6 {
-        let _ = tx_free.send(vec![0u8; frame_len]);
+        drop(tx_free.send(vec![0_u8; frame_len]));
     }
     let writer_handle = std::thread::spawn(move || -> io::Result<()> {
         let mut writer = BufWriter::with_capacity(frame_len.min(4 * 1024 * 1024), stdin);
         while let Ok(buf) = rx_full.recv() {
             writer.write_all(&buf)?;
-            let _ = tx_free.send(buf);
+            drop(tx_free.send(buf));
         }
         writer.flush()
     });
@@ -1393,7 +1442,7 @@ fn pipe_yuv(
     drop(tx_full);
     writer_handle
         .join()
-        .map_err(|_| CliError::Usage("writer thread panicked".to_string()))??;
+        .map_err(|panic| CliError::Usage(format!("writer thread panicked: {panic:?}")))??;
     Ok(())
 }
 
@@ -1409,10 +1458,10 @@ struct StageArgs {
     encode: Encode,
 }
 
-fn cmd_stage(args: StageArgs) -> Result<(), CliError> {
+fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
     if args.at.is_empty() && args.out.is_none() {
         return Err(CliError::Usage(
-            "pass --at <t,...> for review frames or --out <film.mp4>".to_string(),
+            "pass --at <t,...> for review frames or --out <film.mp4>".to_owned(),
         ));
     }
     let t0 = Instant::now();
@@ -1450,7 +1499,7 @@ fn cmd_stage(args: StageArgs) -> Result<(), CliError> {
     let assets = stage.prepare(base, args.svg_scale * args.scale)?;
     let gpu = gpu
         .join()
-        .map_err(|_| CliError::Usage("GPU init thread panicked".to_string()))??;
+        .map_err(|panic| CliError::Usage(format!("GPU init thread panicked: {panic:?}")))??;
     let mut engine = StageEngine::new(gpu, &stage, &assets, args.finish)?;
     eprintln!(
         "loaded {} images and the GPU in {:.2}s",

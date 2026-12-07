@@ -34,7 +34,7 @@ pub enum Overlay {
     Text(Box<Text>),
 }
 
-fn full() -> Track {
+const fn full() -> Track {
     Track::Const(1.0)
 }
 
@@ -50,12 +50,13 @@ pub struct Rise {
     pub blur: f32,
 }
 
-fn default_rise() -> f32 {
+const fn default_rise() -> f32 {
     0.55
 }
 
 impl Rise {
     /// Progress at `t`, from 0 (hidden) to 1 (settled).
+    #[must_use]
     pub fn progress(&self, t: f32) -> f32 {
         ease_out_cubic((t - self.at) / self.duration.max(1e-3))
     }
@@ -101,11 +102,11 @@ pub struct Font {
     pub color: Color,
 }
 
-fn default_weight() -> u16 {
+const fn default_weight() -> u16 {
     400
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WordOrder {
     #[default]
@@ -131,7 +132,7 @@ pub struct Underline {
     pub from: Side,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     #[default]
@@ -205,7 +206,7 @@ pub(crate) struct Prepare<'a> {
 impl Overlay {
     pub(crate) fn prepare(
         &self,
-        p: &Prepare,
+        p: &Prepare<'_>,
         images: &mut Vec<RgbaImage>,
     ) -> Result<Prepared, BoxError> {
         Ok(match self {
@@ -253,10 +254,21 @@ impl Overlay {
             Self::Text(text) => text.prepare(p, images)?,
         })
     }
+
+    pub(crate) const fn opacity(&self) -> &Track {
+        match self {
+            Self::Rect { opacity, .. } | Self::Image { opacity, .. } => opacity,
+            Self::Text(text) => &text.opacity,
+        }
+    }
 }
 
 impl Text {
-    fn prepare(&self, p: &Prepare, images: &mut Vec<RgbaImage>) -> Result<Prepared, BoxError> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential per-word SVG rasterization, ink measurement, marker, and underline layout"
+    )]
+    fn prepare(&self, p: &Prepare<'_>, images: &mut Vec<RgbaImage>) -> Result<Prepared, BoxError> {
         let text = if self.uppercase {
             self.text.to_uppercase()
         } else {
@@ -266,7 +278,9 @@ impl Text {
         let n = words.len();
         let box_h = (self.font.size * 2.0).ceil();
         let [cx, cy] = self.center;
-        let shift = self.marker.map_or(0.0, |m| (2.0 * m.radius + m.gap) / 2.0);
+        let shift = self
+            .marker
+            .map_or(0.0, |m| f32::midpoint(2.0 * m.radius, m.gap));
         let rect = [0.0, cy - box_h / 2.0, p.width, cy + box_h / 2.0];
         let (px_w, px_h) = (
             (p.width * p.scale).round() as u32,
@@ -301,15 +315,14 @@ impl Text {
             );
             let img = p.raster.svg(&svg, Some(p.base), px_w, px_h)?;
             if let Some(b) = ink_box(&img) {
-                ink = Some(match ink {
-                    None => b,
-                    Some(a) => [
+                ink = Some(ink.map_or(b, |a| {
+                    [
                         a[0].min(b[0]),
                         a[1].min(b[1]),
                         a[2].max(b[2]),
                         a[3].max(b[3]),
-                    ],
-                });
+                    ]
+                }));
             }
             images.push(img);
             let start = match self.order {
@@ -457,9 +470,7 @@ impl Prepared {
             }
         }
     }
-}
 
-impl Prepared {
     pub(crate) fn max_sprites(&self) -> usize {
         match self {
             Self::Rect { .. } | Self::Image { .. } => 1,
@@ -484,15 +495,6 @@ fn escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-impl Overlay {
-    pub(crate) fn opacity(&self) -> &Track {
-        match self {
-            Self::Rect { opacity, .. } | Self::Image { opacity, .. } => opacity,
-            Self::Text(text) => &text.opacity,
-        }
-    }
 }
 
 #[cfg(test)]

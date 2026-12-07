@@ -1,0 +1,14 @@
+[files]
+extend-exclude = [ "Cargo.lock", "supply-chain/**", "examples/**" ]
+
+[default]
+extend-ignore-re = [ "PNGs", "flate2" ]
+
+[default.extend-words]
+# Graphics & image-processing abbreviations
+lod = "lod"
+LOD = "LOD"
+
+[default.extend-identifiers]
+# Dynamic Island y-coordinate in device SVG generator
+iy = "iy"

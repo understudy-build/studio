@@ -1,3 +1,6 @@
+//! Headless `wgpu` optical renderer for photographing and filming software on real screens and 3D
+//! stages.
+
 pub mod hdri;
 mod post;
 mod shaders;
@@ -39,7 +42,8 @@ pub enum YuvFormat {
 }
 
 impl YuvFormat {
-    pub fn ffmpeg_pix_fmt(self) -> &'static str {
+    #[must_use]
+    pub const fn ffmpeg_pix_fmt(self) -> &'static str {
         match self {
             Self::Planar420 => "yuv420p",
             Self::Nv12 => "nv12",
@@ -49,12 +53,19 @@ impl YuvFormat {
 
 /// Reusable headless wgpu device + queue so callers can initialize GPU context in parallel with
 /// CPU asset decoding.
+#[derive(Debug)]
 pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
 
 impl GpuContext {
+    /// Requests a headless `wgpu` adapter and logical device synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::NoAdapter`] if no GPU adapter is available or
+    /// [`LensError::DeviceRequest`] if device creation fails.
     pub fn new() -> Result<Self, LensError> {
         pollster::block_on(Self::new_async())
     }
@@ -69,7 +80,7 @@ impl GpuContext {
                 apply_limit_buckets: false,
             })
             .await
-            .map_err(|_| LensError::NoAdapter)?;
+            .map_err(|err| LensError::DeviceRequest(err.to_string()))?;
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -104,6 +115,7 @@ struct SceneUniforms {
     trackpad_dims: [f32; 4],
 }
 
+#[derive(Debug)]
 pub struct LensConfig {
     pub device: DeviceSpec,
     pub page_image: RgbaImage,
@@ -125,6 +137,7 @@ pub struct LensConfig {
     pub grain_strength: f32,
 }
 
+#[derive(Debug)]
 pub struct LensEngine {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -152,11 +165,25 @@ pub struct LensEngine {
 }
 
 impl LensEngine {
+    /// Creates a new headless GPU context and initializes the optical rendering pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError`] if GPU initialization fails.
     pub fn new(config: LensConfig) -> Result<Self, LensError> {
         let gpu = GpuContext::new()?;
         Self::new_with_gpu(gpu, config)
     }
 
+    /// Initializes the optical rendering pipeline using an existing [`GpuContext`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError`] if pipeline or resource initialization fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential GPU sampler, texture upload, bind-group, and pipeline initialization"
+    )]
     pub fn new_with_gpu(gpu: GpuContext, config: LensConfig) -> Result<Self, LensError> {
         let GpuContext { device, queue } = gpu;
 
@@ -247,14 +274,9 @@ impl LensEngine {
             "page-tex",
             wgpu::TextureFormat::Rgba8Unorm,
         );
-        let chrome_fallback;
-        let chrome_img = match &config.chrome_image {
-            Some(img) => img,
-            None => {
-                chrome_fallback = RgbaImage::from_pixel(2, 2, image::Rgba([20, 20, 22, 255]));
-                &chrome_fallback
-            }
-        };
+        let chrome_img = config
+            .chrome_image
+            .unwrap_or_else(|| RgbaImage::from_pixel(2, 2, image::Rgba([20, 20, 22, 255])));
         let chrome_tex = upload_rgba8_mipmapped(
             &device,
             &queue,
@@ -262,7 +284,7 @@ impl LensEngine {
             &mip_rgba8_pipeline,
             &mip_bgl,
             &lin_sampler,
-            chrome_img,
+            &chrome_img,
             "chrome-tex",
             wgpu::TextureFormat::Rgba8Unorm,
         );
@@ -324,7 +346,7 @@ impl LensEngine {
         // Uniform buffers
         let scene_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene-ubuf"),
-            size: std::mem::size_of::<SceneUniforms>() as u64,
+            size: size_of::<SceneUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -428,14 +450,20 @@ impl LensEngine {
         })
     }
 
-    pub fn dimensions(&self) -> (u32, u32) {
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
         self.post.dimensions()
     }
 
-    pub fn can_pack_yuv(&self) -> bool {
+    #[must_use]
+    pub const fn can_pack_yuv(&self) -> bool {
         self.post.can_pack_yuv()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "packs full camera, screen, bezel, HDRI, DoF, and chassis uniform struct"
+    )]
     fn write_scene_uniforms(&self, cam: &CameraState) -> FrameInfo {
         let screen = self.spec.screen_m();
         let lid = self.spec.case_m();
@@ -569,16 +597,25 @@ impl LensEngine {
     }
 
     /// Renders one frame on the GPU and returns packed `width * height * 4` RGBA8 bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::Readback`] if GPU staging buffer readback fails.
     pub fn render_rgba(&mut self, cam: &CameraState) -> Result<Vec<u8>, LensError> {
         let frame = self.write_scene_uniforms(cam);
         self.post
             .render_rgba(&self.device, &self.queue, frame, |enc, target| {
-                self.encode_scene(enc, target)
+                self.encode_scene(enc, target);
             })
     }
 
     /// Pipelined 4-buffered GPU render outputting fused BT.709 TV-range YUV420p or NV12 frames
     /// directly (`width * height * 3 / 2` contiguous bytes per frame, zero `final_tex` roundtrip).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError`] if dimensions are incompatible with GPU YUV packing, readback fails,
+    /// or `on_frame` returns an error.
     pub fn render_stream_yuv<I, F>(
         &mut self,
         cameras: I,
@@ -603,17 +640,27 @@ impl LensEngine {
         )
     }
 
+    /// Renders one frame on the GPU and returns it as an `RgbaImage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::Readback`] if GPU readback fails or buffer dimensions do not match.
     pub fn render_image(&mut self, cam: &CameraState) -> Result<RgbaImage, LensError> {
         let raw = self.render_rgba(cam)?;
-        Ok(RgbaImage::from_raw(self.width, self.height, raw).expect("dimensions match"))
+        RgbaImage::from_raw(self.width, self.height, raw)
+            .ok_or_else(|| LensError::Readback("rendered RGBA buffer size mismatch".to_owned()))
     }
 }
 
 /// Converts packed RGBA8 bytes into packed RGB24 and writes them to `writer` (e.g. `ffmpeg` stdin).
-pub fn write_rgb24(
+///
+/// # Errors
+///
+/// Returns any I/O error raised while writing to `writer`.
+pub fn write_rgb24<W: Write>(
     rgba: &[u8],
     scratch: &mut Vec<u8>,
-    writer: &mut impl Write,
+    writer: &mut W,
 ) -> std::io::Result<()> {
     scratch.clear();
     scratch.reserve((rgba.len() / 4) * 3);
@@ -628,16 +675,17 @@ pub fn write_rgb24(
 fn synthetic_walnut_desk(width: u32, height: u32) -> RgbaImage {
     let mut img = RgbaImage::new(width, height);
     for y in 0..height {
-        let v = y as f32 / height as f32;
+        let coord_v = y as f32 / height as f32;
         for x in 0..width {
-            let u = x as f32 / width as f32;
-            let wave = (v * 38.0 + (u * std::f32::consts::TAU).sin() * 1.4).sin() * 0.5 + 0.5;
-            let fine = ((v * 180.0 + u * 12.0).sin() * 0.5 + 0.5) * 0.15;
+            let coord_u = x as f32 / width as f32;
+            let wave =
+                (coord_v * 38.0 + (coord_u * std::f32::consts::TAU).sin() * 1.4).sin() * 0.5 + 0.5;
+            let fine = ((coord_v * 180.0 + coord_u * 12.0).sin() * 0.5 + 0.5) * 0.15;
             let tone = 0.24 + wave * 0.10 + fine;
-            let r = (tone * 255.0 * 1.05).clamp(0.0, 255.0) as u8;
-            let g = (tone * 255.0 * 0.78).clamp(0.0, 255.0) as u8;
-            let b = (tone * 255.0 * 0.58).clamp(0.0, 255.0) as u8;
-            img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+            let red = (tone * 255.0 * 1.05).clamp(0.0, 255.0) as u8;
+            let green = (tone * 255.0 * 0.78).clamp(0.0, 255.0) as u8;
+            let blue = (tone * 255.0 * 0.58).clamp(0.0, 255.0) as u8;
+            img.put_pixel(x, y, image::Rgba([red, green, blue, 255]));
         }
     }
     img
@@ -647,7 +695,7 @@ pub(crate) fn mip_count(w: u32, h: u32) -> u32 {
     (w.max(h) as f32).log2().floor() as u32 + 1
 }
 
-pub(crate) fn uniform_entry(
+pub(crate) const fn uniform_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -663,7 +711,7 @@ pub(crate) fn uniform_entry(
     }
 }
 
-pub(crate) fn tex_entry(
+pub(crate) const fn tex_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
     filterable: bool,
@@ -680,7 +728,7 @@ pub(crate) fn tex_entry(
     }
 }
 
-pub(crate) fn storage_tex_entry(
+pub(crate) const fn storage_tex_entry(
     binding: u32,
     format: wgpu::TextureFormat,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -696,7 +744,7 @@ pub(crate) fn storage_tex_entry(
     }
 }
 
-pub(crate) fn samp_entry(
+pub(crate) const fn samp_entry(
     binding: u32,
     visibility: wgpu::ShaderStages,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -786,7 +834,10 @@ fn generate_mipmaps_with_views(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal GPU upload helper sharing caller-owned device, queue, encoder, and mip pipeline"
+)]
 pub(crate) fn upload_rgba8_mipmapped(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -948,8 +999,8 @@ mod tests {
             page_image: None,
             hdri_path: None,
             shots: vec![ShotSpec {
-                name: "test".to_string(),
-                move_label: "Still".to_string(),
+                name: "test".to_owned(),
+                move_label: "Still".to_owned(),
                 duration_sec: 1.0,
                 aim_u: ParamCurve::Const(0.0),
                 aim_v: ParamCurve::Const(0.0),
@@ -1048,12 +1099,16 @@ mod tests {
         assert_eq!(img.dimensions(), (320, 214));
         let sum: u64 = img
             .pixels()
-            .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
             .sum();
         assert!(sum > 100_000, "expected non-trivial 3D render");
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end GPU test verifying both YUV420p and NV12 plane layouts"
+    )]
     fn streams_bt709_yuv420p_and_nv12_frames_with_valid_planes() {
         let page = RgbaImage::from_pixel(256, 256, image::Rgba([140, 140, 140, 255]));
         let tl = Timeline::build(ShotList {
@@ -1078,8 +1133,8 @@ mod tests {
             page_image: None,
             hdri_path: None,
             shots: vec![ShotSpec {
-                name: "yuv".to_string(),
-                move_label: "Still".to_string(),
+                name: "yuv".to_owned(),
+                move_label: "Still".to_owned(),
                 duration_sec: 0.2,
                 aim_u: ParamCurve::Const(0.0),
                 aim_v: ParamCurve::Const(0.0),
@@ -1129,7 +1184,7 @@ mod tests {
             .collect();
 
         for fmt in [YuvFormat::Planar420, YuvFormat::Nv12] {
-            let mut count = 0u32;
+            let mut count = 0_u32;
             engine
                 .render_stream_yuv(cams.clone(), fmt, |idx, bytes| {
                     assert_eq!(idx, count);

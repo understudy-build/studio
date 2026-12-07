@@ -1,3 +1,5 @@
+//! Physical camera framing, depth of field, photo recipes, and shot-list timeline evaluation.
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use understudy_build_device::{DeviceId, DeviceSpec};
@@ -66,6 +68,7 @@ pub enum ParamCurve {
 }
 
 impl ParamCurve {
+    #[must_use]
     pub fn sample(self, t: f32) -> f32 {
         match self {
             Self::Const(v) => v,
@@ -73,7 +76,8 @@ impl ParamCurve {
         }
     }
 
-    pub fn endpoints(self) -> (f32, f32) {
+    #[must_use]
+    pub const fn endpoints(self) -> (f32, f32) {
         match self {
             Self::Const(v) => (v, v),
             Self::Range(a, b) => (a, b),
@@ -95,19 +99,19 @@ pub struct HandheldSpec {
     pub dist_fraction: f32,
 }
 
-fn default_handheld_enabled() -> bool {
+const fn default_handheld_enabled() -> bool {
     true
 }
-fn default_handheld_yaw() -> f32 {
+const fn default_handheld_yaw() -> f32 {
     0.18
 }
-fn default_handheld_pitch() -> f32 {
+const fn default_handheld_pitch() -> f32 {
     0.14
 }
-fn default_handheld_roll() -> f32 {
+const fn default_handheld_roll() -> f32 {
     0.10
 }
-fn default_handheld_dist() -> f32 {
+const fn default_handheld_dist() -> f32 {
     0.003
 }
 
@@ -157,16 +161,95 @@ pub struct PhotoRecipeOptions {
 
 impl PhotoRecipe {
     /// Builds a single-frame `ShotList` matching the `photographing-software` shot recipes table.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "static recipe parameter table mapping each preset to a complete ShotList"
+    )]
     pub fn into_shot_list(self, opts: PhotoRecipeOptions) -> ShotList {
         let (yaw, pitch, dist_h, vfov, tilt, f_number, aim_u, aim_v, focus_u, focus_v, clamp) =
             match self {
-                Self::StraightOn => (-16.0, None, 1.6, 36.0, 6.0, 2.8, 0.0, 0.04, -0.18, 0.18, false),
-                Self::LowCloseup => (-34.0, Some(-17.0), 1.3, 40.0, 14.0, 1.8, 0.0, 0.14, 0.0, 0.18, false),
-                Self::TextMacro => (-30.0, Some(-5.0), 0.6, 38.0, 12.0, 1.4, -0.22, 0.20, -0.22, 0.20, false),
-                Self::EdgeMacro => (40.0, Some(-8.0), 0.8, 42.0, 14.0, 1.8, 0.28, 0.10, 0.28, 0.10, false),
-                Self::SquareShallow => (0.0, Some(-6.0), 1.5, 34.0, 0.0, 1.2, -0.15, 0.15, -0.22, 0.20, false),
-                Self::DeskThreeQuarter => (40.0, Some(22.0), 2.2, 34.0, 20.0, 2.8, 0.05, -0.26, 0.12, -0.05, false),
-                Self::FullDevice => (-12.0, Some(8.0), 3.0, 42.0, 6.0, 8.0, 0.0, -0.20, 0.0, 0.05, false),
+                Self::StraightOn => (
+                    -16.0, None, 1.6, 36.0, 6.0, 2.8, 0.0, 0.04, -0.18, 0.18, false,
+                ),
+                Self::LowCloseup => (
+                    -34.0,
+                    Some(-17.0),
+                    1.3,
+                    40.0,
+                    14.0,
+                    1.8,
+                    0.0,
+                    0.14,
+                    0.0,
+                    0.18,
+                    false,
+                ),
+                Self::TextMacro => (
+                    -30.0,
+                    Some(-5.0),
+                    0.6,
+                    38.0,
+                    12.0,
+                    1.4,
+                    -0.22,
+                    0.20,
+                    -0.22,
+                    0.20,
+                    false,
+                ),
+                Self::EdgeMacro => (
+                    40.0,
+                    Some(-8.0),
+                    0.8,
+                    42.0,
+                    14.0,
+                    1.8,
+                    0.28,
+                    0.10,
+                    0.28,
+                    0.10,
+                    false,
+                ),
+                Self::SquareShallow => (
+                    0.0,
+                    Some(-6.0),
+                    1.5,
+                    34.0,
+                    0.0,
+                    1.2,
+                    -0.15,
+                    0.15,
+                    -0.22,
+                    0.20,
+                    false,
+                ),
+                Self::DeskThreeQuarter => (
+                    40.0,
+                    Some(22.0),
+                    2.2,
+                    34.0,
+                    20.0,
+                    2.8,
+                    0.05,
+                    -0.26,
+                    0.12,
+                    -0.05,
+                    false,
+                ),
+                Self::FullDevice => (
+                    -12.0,
+                    Some(8.0),
+                    3.0,
+                    42.0,
+                    6.0,
+                    8.0,
+                    0.0,
+                    -0.20,
+                    0.0,
+                    0.05,
+                    false,
+                ),
             };
         ShotList {
             device: opts.device,
@@ -181,7 +264,12 @@ impl PhotoRecipe {
             theme: opts.theme,
             hdri_rot_rad: match self {
                 Self::FullDevice => 1.85,
-                _ => 3.65,
+                Self::StraightOn
+                | Self::LowCloseup
+                | Self::TextMacro
+                | Self::EdgeMacro
+                | Self::SquareShallow
+                | Self::DeskThreeQuarter => 3.65,
             },
             hdri_exposure: 0.65,
             glare: 0.09,
@@ -194,7 +282,7 @@ impl PhotoRecipe {
             hdri_path: None,
             shots: vec![ShotSpec {
                 name: format!("{self:?}"),
-                move_label: "Still".to_string(),
+                move_label: "Still".to_owned(),
                 duration_sec: 1.0,
                 aim_u: ParamCurve::Const(aim_u),
                 aim_v: ParamCurve::Const(aim_v),
@@ -253,7 +341,7 @@ pub struct ShotSpec {
     pub clamp_to_screen: bool,
 }
 
-fn default_f_number() -> ParamCurve {
+const fn default_f_number() -> ParamCurve {
     ParamCurve::Const(2.8)
 }
 
@@ -296,34 +384,34 @@ pub struct ShotList {
     pub shots: Vec<ShotSpec>,
 }
 
-fn default_device() -> DeviceId {
+const fn default_device() -> DeviceId {
     DeviceId::MacbookPro14
 }
-fn default_width() -> u32 {
+const fn default_width() -> u32 {
     1920
 }
-fn default_height() -> u32 {
+const fn default_height() -> u32 {
     1080
 }
-fn default_fps() -> u32 {
+const fn default_fps() -> u32 {
     30
 }
-fn default_vfov_deg() -> f32 {
+const fn default_vfov_deg() -> f32 {
     36.0
 }
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
-fn default_hdri_rot() -> f32 {
+const fn default_hdri_rot() -> f32 {
     3.65
 }
-fn default_hdri_exposure() -> f32 {
+const fn default_hdri_exposure() -> f32 {
     0.65
 }
-fn default_glare() -> f32 {
+const fn default_glare() -> f32 {
     0.09
 }
-fn default_screen_brightness() -> f32 {
+const fn default_screen_brightness() -> f32 {
     0.94
 }
 
@@ -393,6 +481,12 @@ pub struct CocQuery {
 }
 
 impl Timeline {
+    /// Validates a `ShotList` and precomputes shot spans and planned cut frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpticsError`] if the shot list is empty, render dimensions, FPS, FOV, or page
+    /// height are out of range, or any shot has an invalid duration, aperture, or distance scale.
     pub fn build(spec: ShotList) -> Result<Self, OpticsError> {
         if spec.shots.is_empty() {
             return Err(OpticsError::EmptyShotList);
@@ -415,7 +509,7 @@ impl Timeline {
 
         let mut spans = Vec::with_capacity(spec.shots.len());
         let mut cut_frames = Vec::with_capacity(spec.shots.len().saturating_sub(1));
-        let mut cursor = 0u32;
+        let mut cursor = 0_u32;
 
         for (index, shot) in spec.shots.iter().enumerate() {
             if shot.duration_sec <= 0.0 || !shot.duration_sec.is_finite() {
@@ -469,30 +563,37 @@ impl Timeline {
         })
     }
 
-    pub fn spec(&self) -> &ShotList {
+    #[must_use]
+    pub const fn spec(&self) -> &ShotList {
         &self.spec
     }
 
-    pub fn device(&self) -> DeviceSpec {
+    #[must_use]
+    pub const fn device(&self) -> DeviceSpec {
         self.device
     }
 
+    #[must_use]
     pub fn spans(&self) -> &[ShotSpan] {
         &self.spans
     }
 
+    #[must_use]
     pub fn cut_frames(&self) -> &[u32] {
         &self.cut_frames
     }
 
-    pub fn total_frames(&self) -> u32 {
+    #[must_use]
+    pub const fn total_frames(&self) -> u32 {
         self.total_frames
     }
 
+    #[must_use]
     pub fn duration_sec(&self) -> f32 {
         self.total_frames as f32 / self.spec.fps as f32
     }
 
+    #[must_use]
     pub fn lid_tilt_rad(&self) -> f32 {
         self.spec
             .lid_tilt_deg
@@ -501,6 +602,7 @@ impl Timeline {
     }
 
     /// Advisory editorial warnings (e.g. shot shorter than 2.5s or scroll faster than 350 CSS px/s).
+    #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         for span in &self.spans {
@@ -524,10 +626,24 @@ impl Timeline {
         out
     }
 
+    /// Evaluates the camera state for `frame_index` at the timeline's configured dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpticsError::FrameOutOfRange`] when `frame_index >= self.total_frames()`.
     pub fn frame(&self, frame_index: u32) -> Result<CameraState, OpticsError> {
         self.frame_at_size(frame_index, (self.spec.width, self.spec.height))
     }
 
+    /// Evaluates the camera state for `frame_index` at explicit pixel `dimensions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpticsError::FrameOutOfRange`] when `frame_index >= self.total_frames()`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass camera kinematics evaluation across easing, framing clamp, and DoF"
+    )]
     pub fn frame_at_size(
         &self,
         frame_index: u32,
@@ -543,7 +659,10 @@ impl Timeline {
             .spans
             .iter()
             .find(|s| frame_index >= s.start_frame && frame_index < s.start_frame + s.frame_count)
-            .expect("frame in bounds matches span");
+            .ok_or(OpticsError::FrameOutOfRange {
+                frame: frame_index,
+                total: self.total_frames,
+            })?;
         let shot = &self.spec.shots[span.index];
         let local = frame_index - span.start_frame;
         let p = if span.frame_count > 1 {
@@ -572,15 +691,14 @@ impl Timeline {
 
         let yaw_deg = shot.yaw_deg.sample(e) + hh.yaw_deg;
         let yaw = yaw_deg.to_radians();
-        let pitch = match shot.pitch_deg {
-            Some(p_curve) => p_curve.sample(e).to_radians() + hh.pitch_deg.to_radians(),
-            None => level_pitch(tilt, yaw) + hh.pitch_deg.to_radians(),
-        };
+        let pitch = shot.pitch_deg.map_or_else(
+            || level_pitch(tilt, yaw) + hh.pitch_deg.to_radians(),
+            |p_curve| p_curve.sample(e).to_radians() + hh.pitch_deg.to_radians(),
+        );
         let screen = self.device.screen_m();
 
-        let dist = match shot.dist_in_screen_heights {
-            Some(h_mult) => (h_mult.sample(e) * screen.height * hh.dist_mult).max(0.03),
-            None => {
+        let dist = shot.dist_in_screen_heights.map_or_else(
+            || {
                 let base_dist = full_fill_distance(FillQuery {
                     screen_w_m: screen.width,
                     screen_h_m: screen.height,
@@ -590,8 +708,9 @@ impl Timeline {
                     margin: 1.045,
                 });
                 base_dist * shot.dist_scale.sample(e) * hh.dist_mult
-            }
-        };
+            },
+            |h_mult| (h_mult.sample(e) * screen.height * hh.dist_mult).max(0.03),
+        );
 
         let (clamped_aim_u, clamped_aim_v) = if shot.clamp_to_screen {
             clamp_aim_inside_screen(
@@ -610,7 +729,9 @@ impl Timeline {
             (shot.aim_u.sample(e), shot.aim_v.sample(e))
         };
 
-        let target = self.device.screen_point_m(clamped_aim_u, clamped_aim_v, tilt);
+        let target = self
+            .device
+            .screen_point_m(clamped_aim_u, clamped_aim_v, tilt);
         let dir_from_target = [
             yaw.sin() * pitch.cos(),
             pitch.sin(),
@@ -631,10 +752,12 @@ impl Timeline {
             up = u2;
         }
 
-        let focus_pt = self
-            .device
-            .screen_point_m(shot.focus_u.sample(focus_t), shot.focus_v.sample(focus_t), tilt);
-        let focus_dist_m = dot3(sub3(focus_pt, cam_pos), fwd);
+        let focus_point = self.device.screen_point_m(
+            shot.focus_u.sample(focus_t),
+            shot.focus_v.sample(focus_t),
+            tilt,
+        );
+        let focus_dist_m = dot3(sub3(focus_point, cam_pos), fwd);
         let focal_len_m = 0.012 / tan_v; // 35mm-equivalent 24mm sensor height
 
         Ok(CameraState {
@@ -686,9 +809,11 @@ fn clamp_aim_inside_screen(aim: (f32, f32), ctx: ClampContext) -> (f32, f32) {
     (u, v)
 }
 
-/// Solves for the camera distance that fills the entire frame with screen content at yaw `yaw_rad`
-/// with safety margin `margin` (~1.04-1.06):
+/// Solves for the camera distance that fills the entire frame with screen content at `yaw_rad`.
+///
+/// Uses safety margin `margin` (~1.04-1.06):
 /// `d = (w/2) * (cos(|yaw|) / (m * tan(hfov/2)) - sin|yaw|)` capped by `h / (2 * m * tan(vfov/2))`.
+#[must_use]
 pub fn full_fill_distance(q: FillQuery) -> f32 {
     let tan_v = (q.vfov_rad * 0.5).tan();
     let tan_h = tan_v * q.aspect;
@@ -700,20 +825,24 @@ pub fn full_fill_distance(q: FillQuery) -> f32 {
 
 /// Keeps a tilted screen's vertical edges parallel (no keystone):
 /// `pitch = atan(tan(tilt) * cos(yaw))`.
+#[must_use]
 pub fn level_pitch(lid_tilt_rad: f32, yaw_rad: f32) -> f32 {
     (lid_tilt_rad.tan() * yaw_rad.cos()).atan()
 }
 
 /// 35mm-equivalent Circle of Confusion diameter in pixels.
+#[must_use]
 pub fn coc_px(q: CocQuery) -> f32 {
     let s1 = q.focus_dist_m.max(q.focal_len_m + 0.015);
     let s2 = q.depth_m.max(0.015);
-    let c_sensor =
-        (q.focal_len_m * q.focal_len_m) / (q.f_number * (s1 - q.focal_len_m)) * (s2 - s1).abs() / s2;
+    let c_sensor = (q.focal_len_m * q.focal_len_m) / (q.f_number * (s1 - q.focal_len_m))
+        * (s2 - s1).abs()
+        / s2;
     c_sensor * (q.image_height_px / 0.024)
 }
 
 /// Ease in over the first quarter, then hold constant speed through the cut (`filming-software`).
+#[must_use]
 pub fn glide(p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
     let q = 0.25;
@@ -725,6 +854,7 @@ pub fn glide(p: f32) -> f32 {
     }
 }
 
+#[must_use]
 pub fn ease_in_out(p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
     if p < 0.5 {
@@ -734,11 +864,13 @@ pub fn ease_in_out(p: f32) -> f32 {
     }
 }
 
+#[must_use]
 pub fn ease_out_cubic(p: f32) -> f32 {
     let p = p.clamp(0.0, 1.0);
     1.0 - (1.0 - p).powi(3)
 }
 
+#[must_use]
 pub fn apply_easing(kind: EasingKind, p: f32) -> f32 {
     match kind {
         EasingKind::Glide => glide(p),
@@ -748,6 +880,7 @@ pub fn apply_easing(kind: EasingKind, p: f32) -> f32 {
     }
 }
 
+#[must_use]
 pub fn handheld_offset(seq_t_sec: f32, spec: HandheldSpec) -> HandheldOffset {
     if !spec.enabled {
         return HandheldOffset {
@@ -806,8 +939,8 @@ mod tests {
 
     fn sample_shot(name: &str, duration_sec: f32) -> ShotSpec {
         ShotSpec {
-            name: name.to_string(),
-            move_label: "Text macro".to_string(),
+            name: name.to_owned(),
+            move_label: "Text macro".to_owned(),
             duration_sec,
             aim_u: ParamCurve::Range(-0.34, -0.18),
             aim_v: ParamCurve::Const(0.22),
@@ -837,7 +970,7 @@ mod tests {
             lid_tilt_deg: None,
             page_height_pt: 2578.0,
             include_chrome: true,
-            domain: Some("understudy.build".to_string()),
+            domain: Some("understudy.build".to_owned()),
             theme: ThemeMode::Dark,
             hdri_rot_rad: 3.65,
             hdri_exposure: 0.65,
@@ -925,8 +1058,14 @@ mod tests {
             let hit = add3(cam.cam_pos, scale3(rd, t));
             let lx = dot3(hit, sx).abs();
             let ly = dot3(hit, sy).abs();
-            assert!(lx <= screen.width * 0.5, "corner ({nx},{ny}) leaked X: {lx}");
-            assert!(ly <= screen.height * 0.5, "corner ({nx},{ny}) leaked Y: {ly}");
+            assert!(
+                lx <= screen.width * 0.5,
+                "corner ({nx},{ny}) leaked X: {lx}"
+            );
+            assert!(
+                ly <= screen.height * 0.5,
+                "corner ({nx},{ny}) leaked Y: {ly}"
+            );
         }
     }
 
@@ -949,7 +1088,7 @@ mod tests {
             width: 1500,
             height: 1000,
             page_height_pt: 2578.0,
-            domain: Some("understudy.build".to_string()),
+            domain: Some("understudy.build".to_owned()),
             theme: ThemeMode::Dark,
             include_chrome: true,
             scroll_pt: 0.0,

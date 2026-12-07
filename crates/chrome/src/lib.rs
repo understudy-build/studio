@@ -1,7 +1,9 @@
+//! Page capture slice stitching, synthetic OS/browser chrome, and 2D device frame compositing.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use image::{GenericImage, GenericImageView, RgbaImage};
+use image::{GenericImage as _, GenericImageView as _, RgbaImage};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
 use serde::{Deserialize, Serialize};
@@ -64,6 +66,11 @@ pub struct SliceEntry {
 }
 
 /// Stitches 2x viewport slices from a `slices.json` manifest into one full-page RGBA image.
+///
+/// # Errors
+///
+/// Returns [`ChromeError`] if the manifest cannot be read or parsed, contains no slices, or any
+/// slice image fails to open or composite.
 pub fn stitch_slices(manifest_path: &Path) -> Result<RgbaImage, ChromeError> {
     let raw = fs::read_to_string(manifest_path).map_err(|source| ChromeError::Io {
         path: manifest_path.to_path_buf(),
@@ -119,9 +126,9 @@ pub struct BrowserChromeSpec {
 impl Default for BrowserChromeSpec {
     fn default() -> Self {
         Self {
-            domain: "understudy.build".to_string(),
+            domain: "understudy.build".to_owned(),
             theme: ChromeTheme::Dark,
-            time_label: "Sun Dec 6   15:36".to_string(),
+            time_label: "Sun Dec 6   15:36".to_owned(),
             width_px: 3024,
             height_px: 178,
             draw_notch: true,
@@ -130,6 +137,10 @@ impl Default for BrowserChromeSpec {
 }
 
 /// Renders a synthetic macOS menu bar + Safari toolbar at 2x panel resolution via SVG + system fonts.
+///
+/// # Errors
+///
+/// Returns [`ChromeError`] if SVG parsing or rasterization fails.
 pub fn render_browser_chrome(spec: &BrowserChromeSpec) -> Result<RgbaImage, ChromeError> {
     let svg = build_chrome_svg(spec);
     rasterize_svg(&svg, spec.width_px, spec.height_px)
@@ -237,7 +248,7 @@ impl Default for DeviceFrameOptions {
             scale: 1.0,
             padding_pt: 24.0,
             transparent_bg: true,
-            background: "#f4f4f5".to_string(),
+            background: "#f4f4f5".to_owned(),
             fit: MediaFit::Cover,
         }
     }
@@ -245,6 +256,10 @@ impl Default for DeviceFrameOptions {
 
 /// Renders a deterministic 2D device frame PNG (`device-frames`) and composites optional screen media
 /// without stretching.
+///
+/// # Errors
+///
+/// Returns [`ChromeError`] if frame SVG rasterization or image compositing fails.
 pub fn render_device_frame(
     spec: &DeviceSpec,
     content: Option<&RgbaImage>,
@@ -252,7 +267,7 @@ pub fn render_device_frame(
 ) -> Result<RgbaImage, ChromeError> {
     let scale = options.scale.max(0.25);
     let svg_opts = FrameSvgOptions {
-        screen_fill: "#131313".to_string(),
+        screen_fill: "#131313".to_owned(),
         padding_pt: options.padding_pt,
         transparent_bg: options.transparent_bg,
         background: options.background.clone(),
@@ -280,7 +295,7 @@ pub fn render_device_frame(
 
         // Re-overlay only the cutout so notches/Dynamic Islands sit above screen content
         let cutout_only = spec.to_svg(&FrameSvgOptions {
-            screen_fill: "none".to_string(),
+            screen_fill: "none".to_owned(),
             padding_pt: options.padding_pt,
             transparent_bg: true,
             background: String::new(),
@@ -293,9 +308,10 @@ pub fn render_device_frame(
                 let p = overlay.get_pixel(x, y);
                 if p[3] > 0 {
                     let dst = base.get_pixel_mut(x, y);
-                    let a = p[3] as f32 / 255.0;
+                    let a = f32::from(p[3]) / 255.0;
                     for c in 0..3 {
-                        dst[c] = (p[c] as f32 * a + dst[c] as f32 * (1.0 - a)).round() as u8;
+                        dst[c] =
+                            (f32::from(p[c]) * a + f32::from(dst[c]) * (1.0 - a)).round() as u8;
                     }
                 }
             }
@@ -322,22 +338,29 @@ fn fit_media(src: &RgbaImage, target: (u32, u32), fit: MediaFit) -> RgbaImage {
             // Crop from top-center so hero headers stay intact
             let crop_x = rw.saturating_sub(tw) / 2;
             let view = resized.view(crop_x, 0, tw.min(rw), th.min(rh)).to_image();
-            let _ = out.copy_from(&view, 0, 0);
+            image::imageops::replace(&mut out, &view, 0, 0);
         }
         MediaFit::Contain => {
             let ox = tw.saturating_sub(rw) / 2;
             let oy = th.saturating_sub(rh) / 2;
-            let _ = out.copy_from(&resized, ox, oy);
+            image::imageops::replace(&mut out, &resized, i64::from(ox), i64::from(oy));
         }
     }
     out
 }
 
+/// Rasterizes an SVG document into an un-premultiplied `RgbaImage` of size `width` x `height`.
+///
+/// # Errors
+///
+/// Returns [`ChromeError::Svg`] if `svg` fails to parse or [`ChromeError::PixmapAlloc`] if the
+/// requested dimensions cannot be allocated.
 pub fn rasterize_svg(svg: &str, width: u32, height: u32) -> Result<RgbaImage, ChromeError> {
     let mut opt = usvg::Options::default();
     opt.fontdb_mut().load_system_fonts();
     let tree = usvg::Tree::from_str(svg, &opt)?;
-    let mut pixmap = Pixmap::new(width, height).ok_or(ChromeError::PixmapAlloc { width, height })?;
+    let mut pixmap =
+        Pixmap::new(width, height).ok_or(ChromeError::PixmapAlloc { width, height })?;
     let sx = width as f32 / tree.size().width();
     let sy = height as f32 / tree.size().height();
     resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
@@ -347,13 +370,13 @@ pub fn rasterize_svg(svg: &str, width: u32, height: u32) -> Result<RgbaImage, Ch
     for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {
-            let af = a as f32 / 255.0;
-            px[0] = ((px[0] as f32 / af).min(255.0)) as u8;
-            px[1] = ((px[1] as f32 / af).min(255.0)) as u8;
-            px[2] = ((px[2] as f32 / af).min(255.0)) as u8;
+            let af = f32::from(a) / 255.0;
+            px[0] = ((f32::from(px[0]) / af).min(255.0)) as u8;
+            px[1] = ((f32::from(px[1]) / af).min(255.0)) as u8;
+            px[2] = ((f32::from(px[2]) / af).min(255.0)) as u8;
         }
     }
-    Ok(RgbaImage::from_raw(width, height, rgba).expect("pixmap dimensions match"))
+    RgbaImage::from_raw(width, height, rgba).ok_or(ChromeError::PixmapAlloc { width, height })
 }
 
 fn xml_escape(s: &str) -> String {
@@ -435,7 +458,8 @@ mod tests {
 
     #[test]
     fn stitches_overlapping_slices_cleanly() {
-        let dir = std::env::temp_dir().join(format!("understudy-chrome-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("understudy-chrome-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let s0 = RgbaImage::from_pixel(40, 20, image::Rgba([10, 20, 30, 255]));
         let mut s1 = RgbaImage::from_pixel(40, 20, image::Rgba([200, 100, 50, 255]));
@@ -460,6 +484,6 @@ mod tests {
         assert_eq!(stitched.dimensions(), (40, 30));
         assert_eq!(stitched.get_pixel(5, 5), &image::Rgba([10, 20, 30, 255]));
         assert_eq!(stitched.get_pixel(5, 25), &image::Rgba([200, 100, 50, 255]));
-        let _ = fs::remove_dir_all(&dir);
+        drop(fs::remove_dir_all(&dir));
     }
 }

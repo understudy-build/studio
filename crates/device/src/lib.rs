@@ -1,3 +1,6 @@
+//! Hardware geometry, dimensions, and deterministic 2D SVG frame specs for photographing and
+//! filming software.
+
 use std::fmt;
 use std::str::FromStr;
 
@@ -39,22 +42,23 @@ pub enum DeviceId {
 }
 
 impl DeviceId {
-    pub const ALL: &'static [DeviceId] = &[
-        DeviceId::MacbookPro14,
-        DeviceId::MacbookPro16,
-        DeviceId::MacbookNeo13,
-        DeviceId::StudioDisplay,
-        DeviceId::Iphone17,
-        DeviceId::Iphone18Pro,
-        DeviceId::Iphone18ProMax,
-        DeviceId::IphoneAir,
-        DeviceId::IphoneDuoClosed,
-        DeviceId::IphoneDuoOpen,
-        DeviceId::IpadPro11,
-        DeviceId::IpadPro13,
+    pub const ALL: &'static [Self] = &[
+        Self::MacbookPro14,
+        Self::MacbookPro16,
+        Self::MacbookNeo13,
+        Self::StudioDisplay,
+        Self::Iphone17,
+        Self::Iphone18Pro,
+        Self::Iphone18ProMax,
+        Self::IphoneAir,
+        Self::IphoneDuoClosed,
+        Self::IphoneDuoOpen,
+        Self::IpadPro11,
+        Self::IpadPro13,
     ];
 
-    pub fn slug(self) -> &'static str {
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
         match self {
             Self::MacbookPro14 => "macbook-pro-14",
             Self::MacbookPro16 => "macbook-pro-16",
@@ -71,7 +75,12 @@ impl DeviceId {
         }
     }
 
-    pub fn spec(self) -> DeviceSpec {
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive static catalog of device hardware specifications"
+    )]
+    pub const fn spec(self) -> DeviceSpec {
         match self {
             // 14-inch MacBook Pro M6 (lid 312.6 x 207.1 mm, active screen 304.5 x 197.8 mm)
             Self::MacbookPro14 => DeviceSpec {
@@ -186,9 +195,7 @@ impl DeviceId {
                     top: 4.78,
                     bottom: 0.0,
                 },
-                cutout: Cutout::BezelCamera {
-                    diameter_mm: 0.72,
-                },
+                cutout: Cutout::BezelCamera { diameter_mm: 0.72 },
                 default_tilt_deg: 6.0,
                 browser_chrome_pt: Some(BrowserChromeMetrics {
                     menu_bar_pt: 37.0,
@@ -229,9 +236,7 @@ impl DeviceId {
                     top: 0.0,
                     bottom: 0.0,
                 },
-                cutout: Cutout::BezelCamera {
-                    diameter_mm: 1.4,
-                },
+                cutout: Cutout::BezelCamera { diameter_mm: 1.4 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: Some(BrowserChromeMetrics {
                     menu_bar_pt: 37.0,
@@ -440,9 +445,7 @@ impl DeviceId {
                     top: 3.8,
                     bottom: 3.8,
                 },
-                cutout: Cutout::BezelCamera {
-                    diameter_mm: 1.6,
-                },
+                cutout: Cutout::BezelCamera { diameter_mm: 1.6 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
                 laptop_chassis_mm: None,
@@ -468,9 +471,7 @@ impl DeviceId {
                     top: 3.8,
                     bottom: 3.8,
                 },
-                cutout: Cutout::BezelCamera {
-                    diameter_mm: 1.6,
-                },
+                cutout: Cutout::BezelCamera { diameter_mm: 1.6 },
                 default_tilt_deg: 0.0,
                 browser_chrome_pt: None,
                 laptop_chassis_mm: None,
@@ -494,7 +495,7 @@ impl FromStr for DeviceId {
             .iter()
             .copied()
             .find(|id| id.slug() == normalized)
-            .ok_or_else(|| DeviceError::UnknownDevice(s.to_string()))
+            .ok_or_else(|| DeviceError::UnknownDevice(s.to_owned()))
     }
 }
 
@@ -515,10 +516,12 @@ pub struct Size2D {
 }
 
 impl Size2D {
+    #[must_use]
     pub const fn new(width: f32, height: f32) -> Self {
         Self { width, height }
     }
 
+    #[must_use]
     pub fn aspect(self) -> f32 {
         self.width / self.height
     }
@@ -544,6 +547,7 @@ pub struct BrowserChromeMetrics {
 }
 
 impl BrowserChromeMetrics {
+    #[must_use]
     pub fn total_height_pt(self) -> f32 {
         self.menu_bar_pt + self.toolbar_pt
     }
@@ -644,24 +648,27 @@ pub struct FrameSvgOptions {
 impl Default for FrameSvgOptions {
     fn default() -> Self {
         Self {
-            screen_fill: "#131313".to_string(),
+            screen_fill: "#131313".to_owned(),
             padding_pt: 0.0,
             transparent_bg: true,
-            background: "#f4f4f5".to_string(),
+            background: "#f4f4f5".to_owned(),
             cutout_only: false,
         }
     }
 }
 
 impl DeviceSpec {
+    #[must_use]
     pub fn screen_m(&self) -> Size2D {
         Size2D::new(self.screen_mm.width * 0.001, self.screen_mm.height * 0.001)
     }
 
+    #[must_use]
     pub fn case_m(&self) -> Size2D {
         Size2D::new(self.case_mm.width * 0.001, self.case_mm.height * 0.001)
     }
 
+    #[must_use]
     pub fn bezel_m(&self) -> Insets {
         Insets {
             side: self.bezel_mm.side * 0.001,
@@ -670,11 +677,13 @@ impl DeviceSpec {
         }
     }
 
+    #[must_use]
     pub fn edge_m(&self) -> f32 {
         self.edge_mm * 0.001
     }
 
     /// Logical points per millimetre derived from the active screen width.
+    #[must_use]
     pub fn pt_per_mm(&self) -> f32 {
         self.screen_pt.width / self.screen_mm.width
     }
@@ -683,26 +692,29 @@ impl DeviceSpec {
     pub fn page_viewport_pt(&self, include_chrome: bool) -> Size2D {
         let chrome_h = if include_chrome {
             self.browser_chrome_pt
-                .map(BrowserChromeMetrics::total_height_pt)
-                .unwrap_or(0.0)
+                .map_or(0.0, BrowserChromeMetrics::total_height_pt)
         } else {
             0.0
         };
-        Size2D::new(self.screen_pt.width, (self.screen_pt.height - chrome_h).max(1.0))
+        Size2D::new(
+            self.screen_pt.width,
+            (self.screen_pt.height - chrome_h).max(1.0),
+        )
     }
 
     /// Fraction of screen height occupied by OS + browser chrome (0.0 on phones/tablets).
+    #[must_use]
     pub fn chrome_fraction(&self, include_chrome: bool) -> f32 {
         if !include_chrome {
             return 0.0;
         }
         self.browser_chrome_pt
-            .map(|c| c.total_height_pt() / self.screen_pt.height)
-            .unwrap_or(0.0)
+            .map_or(0.0, |c| c.total_height_pt() / self.screen_pt.height)
     }
 
     /// 3D world-space point on the tilted screen plane for normalized screen coordinates
     /// `u` in `[-0.5, 0.5]` (left to right) and `v` in `[-0.5, 0.5]` (bottom to top).
+    #[must_use]
     pub fn screen_point_m(&self, u: f32, v: f32, tilt_rad: f32) -> [f32; 3] {
         let screen = self.screen_m();
         let lx = u * screen.width;
@@ -712,6 +724,7 @@ impl DeviceSpec {
     }
 
     /// 2D case and screen rectangle in logical screen points.
+    #[must_use]
     pub fn bounds_pt(&self) -> ScreenBoundsPt {
         let k = self.pt_per_mm();
         let case_width = self.case_mm.width * k;
@@ -730,6 +743,11 @@ impl DeviceSpec {
 
     /// Deterministic SVG outline of the hardware frame with a screen placeholder rectangle.
     /// No generative approximations; dimensions come directly from `DeviceSpec`.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential SVG assembly for bezel, glass, screen cutout, and hardware buttons"
+    )]
     pub fn to_svg(&self, options: &FrameSvgOptions) -> String {
         let k = self.pt_per_mm();
         let b = self.bounds_pt();
@@ -744,7 +762,14 @@ impl DeviceSpec {
         let r_scr_top = self.screen_corner_mm.top * k;
         let r_scr_bot = self.screen_corner_mm.bottom * k;
 
-        let case_path = rounded_rect_path(pad, pad, b.case_width, b.case_height, r_case_top, r_case_bot);
+        let case_path = rounded_rect_path(
+            pad,
+            pad,
+            b.case_width,
+            b.case_height,
+            r_case_top,
+            r_case_bot,
+        );
         let glass_path = rounded_rect_path(
             pad + edge,
             pad + edge,
@@ -841,10 +866,7 @@ impl DeviceSpec {
 
         if options.cutout_only {
             return format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.2} {h:.2}" width="{w:.2}" height="{h:.2}">{cutout}</svg>"##,
-                w = total_w,
-                h = total_h,
-                cutout = cutout_svg,
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w:.2} {total_h:.2}" width="{total_w:.2}" height="{total_h:.2}">{cutout_svg}</svg>"#,
             );
         }
 

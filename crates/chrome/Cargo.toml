@@ -3,6 +3,7 @@ name = "understudy-build-chrome"
 description = "Page capture slice stitching, synthetic OS/browser chrome, and 2D device frame compositing."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -13,5 +14,7 @@ resvg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tiny-skia.workspace = true
 understudy-build-device.workspace = true
+
+[lints]
+workspace = true

@@ -29,7 +29,7 @@ struct ViewUniforms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct QuadUniforms {
     center: [f32; 4],
     half_u: [f32; 4],
@@ -43,7 +43,7 @@ struct QuadUniforms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SpriteUniforms {
     rect: [f32; 4],
     color: [f32; 4],
@@ -51,6 +51,7 @@ struct SpriteUniforms {
 }
 
 /// A uniform buffer of fixed-stride blocks addressed with dynamic offsets.
+#[derive(Debug)]
 struct Blocks {
     buf: wgpu::Buffer,
     bg: wgpu::BindGroup,
@@ -64,8 +65,8 @@ impl Blocks {
         count: usize,
         label: &str,
     ) -> Self {
-        let align = device.limits().min_uniform_buffer_offset_alignment as u64;
-        let size = std::mem::size_of::<T>() as u64;
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment);
+        let size = size_of::<T>() as u64;
         let stride = size.div_ceil(align) * align;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
@@ -97,7 +98,7 @@ impl Blocks {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<T>() as u64),
+                    min_binding_size: wgpu::BufferSize::new(size_of::<T>() as u64),
                 },
                 count: None,
             }],
@@ -113,23 +114,24 @@ impl Blocks {
         scratch.resize(self.stride as usize * items.len(), 0);
         for (i, item) in items.iter().enumerate() {
             let at = i * self.stride as usize;
-            scratch[at..at + std::mem::size_of::<T>()].copy_from_slice(bytemuck::bytes_of(item));
+            scratch[at..at + size_of::<T>()].copy_from_slice(bytemuck::bytes_of(item));
         }
         queue.write_buffer(&self.buf, 0, scratch);
     }
 
-    fn offset(&self, i: usize) -> u32 {
+    const fn offset(&self, i: usize) -> u32 {
         (i as u64 * self.stride) as u32
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Scratch {
     quads: Vec<QuadUniforms>,
     sprites: Vec<SpriteUniforms>,
     bytes: Vec<u8>,
 }
 
+#[derive(Debug)]
 pub struct StageEngine {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -157,6 +159,15 @@ pub struct StageEngine {
 }
 
 impl StageEngine {
+    /// Initializes the GPU pipelines and uploads every prepared texture for `stage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError`] if GPU initialization fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential GPU texture upload, uniform allocation, and surface/sprite/pack pipeline setup"
+    )]
     pub fn new(
         gpu: GpuContext,
         stage: &Stage,
@@ -220,7 +231,7 @@ impl StageEngine {
                 label,
                 TEXTURE_FORMAT,
             )
-            .create_view(&Default::default())
+            .create_view(&wgpu::TextureViewDescriptor::default())
         };
         let views: Vec<wgpu::TextureView> = assets
             .images
@@ -291,7 +302,7 @@ impl StageEngine {
 
         let view_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage-view-ubuf"),
-            size: std::mem::size_of::<ViewUniforms>() as u64,
+            size: size_of::<ViewUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -362,13 +373,13 @@ impl StageEngine {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &targets,
                 }),
                 primitive: wgpu::PrimitiveState::default(),
@@ -376,10 +387,10 @@ impl StageEngine {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: Default::default(),
+                multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             })
@@ -410,13 +421,13 @@ impl StageEngine {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
                     entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: TARGET_FORMAT,
                         blend: Some(wgpu::BlendState {
@@ -428,7 +439,7 @@ impl StageEngine {
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
-                multisample: Default::default(),
+                multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             })
@@ -452,7 +463,7 @@ impl StageEngine {
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 })
-                .create_view(&Default::default())
+                .create_view(&wgpu::TextureViewDescriptor::default())
         };
         let color_view = target("stage-color", TARGET_FORMAT);
         let coc_view = target("stage-coc", TARGET_FORMAT);
@@ -518,11 +529,13 @@ impl StageEngine {
         })
     }
 
-    pub fn dimensions(&self) -> (u32, u32) {
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
         self.post.dimensions()
     }
 
-    pub fn can_pack_yuv(&self) -> bool {
+    #[must_use]
+    pub const fn can_pack_yuv(&self) -> bool {
         self.post.can_pack_yuv()
     }
 
@@ -548,21 +561,18 @@ impl StageEngine {
             };
             let len = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
             let (edge_rgb, edge_w) = q.edge.unwrap_or(([0.0; 3], 0.0));
-            let (wipe, caret) = match q.wipe {
-                Some(wipe) => {
-                    let side = match wipe.from {
-                        Side::Right => 1.0,
-                        Side::Left => -1.0,
-                    };
-                    let (rgb, width, glow, glow_radius) =
-                        wipe.caret.unwrap_or(([0.0; 3], 0.0, 0.0, 0.0));
-                    (
-                        [wipe.boundary, side, width, glow_radius],
-                        [rgb[0], rgb[1], rgb[2], glow],
-                    )
-                }
-                None => ([0.0; 4], [0.0; 4]),
-            };
+            let (wipe, caret) = q.wipe.map_or(([0.0; 4], [0.0; 4]), |wipe| {
+                let side = match wipe.from {
+                    Side::Right => 1.0,
+                    Side::Left => -1.0,
+                };
+                let (rgb, width, glow, glow_radius) =
+                    wipe.caret.unwrap_or(([0.0; 3], 0.0, 0.0, 0.0));
+                (
+                    [wipe.boundary, side, width, glow_radius],
+                    [rgb[0], rgb[1], rgb[2], glow],
+                )
+            });
             let (dim, spread) = q.pool.unwrap_or((0.0, 1.0));
             QuadUniforms {
                 center: [q.center[0], q.center[1], q.center[2], q.opacity],
@@ -608,7 +618,7 @@ impl StageEngine {
     ) {
         let [r, g, b] = self.background.map(f64::from);
         // Past every surface the scene is at infinite depth, where the blur reaches coc_scale.
-        let far_coc = frame.view.coc_scale.min(frame.view.max_blur_px) as f64;
+        let far_coc = f64::from(frame.view.coc_scale.min(frame.view.max_blur_px));
         let attachment = |view, clear| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -654,7 +664,7 @@ impl StageEngine {
                     continue;
                 }
                 let tex_bg = match q.paint {
-                    Paint::Texture(b) => &self.binding_bgs[b],
+                    Paint::Texture(binding_idx) => &self.binding_bgs[binding_idx],
                     Paint::Color(_) => &self.blank_bg,
                 };
                 rp.set_bind_group(1, &self.quads.bg, &[self.quads.offset(i)]);
@@ -696,23 +706,38 @@ impl StageEngine {
     }
 
     /// Renders one frame and returns packed `width * height * 4` RGBA8 bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::Readback`] if GPU staging buffer readback fails.
     pub fn render_rgba(&mut self, frame: &Frame) -> Result<Vec<u8>, LensError> {
         let mut scratch = std::mem::take(&mut self.scratch);
         let info = self.write_uniforms(frame, &mut scratch);
         self.scratch = scratch;
         self.post
             .render_rgba(&self.device, &self.queue, info, |enc, target| {
-                self.encode_scene(frame, enc, target)
+                self.encode_scene(frame, enc, target);
             })
     }
 
+    /// Renders one frame and returns it as an `RgbaImage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::Readback`] if GPU readback fails or buffer dimensions do not match.
     pub fn render_image(&mut self, frame: &Frame) -> Result<RgbaImage, LensError> {
         let (w, h) = self.dimensions();
         let raw = self.render_rgba(frame)?;
-        Ok(RgbaImage::from_raw(w, h, raw).expect("dimensions match"))
+        RgbaImage::from_raw(w, h, raw)
+            .ok_or_else(|| LensError::Readback("rendered RGBA buffer size mismatch".to_owned()))
     }
 
     /// Pipelined GPU render of BT.709 TV-range YUV420p or NV12 frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError`] if dimensions are incompatible with GPU YUV packing, readback fails,
+    /// or `on_frame` returns an error.
     pub fn render_stream_yuv<I, F>(
         &mut self,
         frames: I,

@@ -1,0 +1,44 @@
+msrv = "1.100.1"
+
+allow-dbg-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+
+doc-valid-idents = [
+  "ANSI",
+  "BT.709",
+  "CoC",
+  "DX12",
+  "DirectX",
+  "DoF",
+  "FFmpeg",
+  "GitHub",
+  "H.264",
+  "HDRI",
+  "JPEG",
+  "MacBook",
+  "Metal",
+  "NV12",
+  "OpenGL",
+  "PNG",
+  "ProMotion",
+  "RGB24",
+  "RGBE",
+  "RGBA",
+  "RGBA8",
+  "SVG",
+  "TouchID",
+  "VideoToolbox",
+  "Vulkan",
+  "WGSL",
+  "WebGPU",
+  "YUV420p",
+  "iPad",
+  "iPhone",
+  "macOS",
+  "sRGB",
+  "wgpu",
+]

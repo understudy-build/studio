@@ -53,29 +53,37 @@ pub enum StageError {
 }
 
 /// An sRGB `#rrggbb` color.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color(pub [u8; 3]);
 
 impl Color {
+    #[must_use]
     pub fn linear(self) -> [f32; 3] {
-        self.0.map(|c| (c as f32 / 255.0).powf(2.2))
+        self.0.map(|c| (f32::from(c) / 255.0).powf(2.2))
     }
 
+    #[must_use]
     pub fn hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.0[0], self.0[1], self.0[2])
     }
 }
 
 impl<'de> Deserialize<'de> for Color {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
         parse_hex(&s).ok_or_else(|| serde::de::Error::custom(StageError::InvalidColor(s)))
     }
 }
 
 fn parse_hex(s: &str) -> Option<Color> {
-    let hex = s.strip_prefix('#').filter(|h| h.len() == 6)?;
-    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    let hex = s.strip_prefix('#')?.as_bytes();
+    if hex.len() != 6 {
+        return None;
+    }
+    let byte = |i: usize| {
+        let pair = std::str::from_utf8(hex.get(i..i + 2)?).ok()?;
+        u8::from_str_radix(pair, 16).ok()
+    };
     Some(Color([byte(0)?, byte(2)?, byte(4)?]))
 }
 
@@ -83,6 +91,10 @@ fn parse_hex(s: &str) -> Option<Color> {
 const WHITE: Color = Color([0xff, 0xff, 0xff]);
 
 #[derive(Debug, Clone, Deserialize)]
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "px_scale is internal state derived solely through Stage::scale"
+)]
 pub struct Stage {
     #[serde(default = "default_width")]
     pub width: u32,
@@ -110,19 +122,19 @@ pub struct Stage {
     px_scale: f32,
 }
 
-fn default_width() -> u32 {
+const fn default_width() -> u32 {
     1920
 }
-fn default_height() -> u32 {
+const fn default_height() -> u32 {
     1080
 }
-fn default_fps() -> u32 {
+const fn default_fps() -> u32 {
     24
 }
-fn default_background() -> Color {
+const fn default_background() -> Color {
     WHITE
 }
-fn unit() -> f32 {
+const fn unit() -> f32 {
     1.0
 }
 
@@ -149,10 +161,10 @@ pub struct OrbitCamera {
     pub max_blur_px: f32,
 }
 
-fn default_focal() -> Track {
+const fn default_focal() -> Track {
     Track::Const(35.0)
 }
-fn default_max_blur() -> f32 {
+const fn default_max_blur() -> f32 {
     24.0
 }
 
@@ -162,9 +174,10 @@ pub struct Pool {
     pub radius: Track,
 }
 
-/// A flat rectangle. Unrotated, it lies in the XY plane facing +Z with its texture upright;
-/// `rotation_deg` turns it in X, then Y, then Z order (`[-90, 0, 0]` lays it on the floor with
-/// its top edge toward -Z). Lengths are in world units.
+/// A flat rectangle positioned in 3D world units.
+///
+/// Unrotated, it lies in the XY plane facing +Z with its texture upright; `rotation_deg` turns it
+/// in X, then Y, then Z order (`[-90, 0, 0]` lays it on the floor with its top edge toward -Z).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Surface {
     pub name: String,
@@ -190,7 +203,7 @@ pub struct Surface {
     pub fill: Fill,
 }
 
-fn default_opacity() -> Track {
+const fn default_opacity() -> Track {
     Track::Const(1.0)
 }
 
@@ -336,7 +349,7 @@ pub struct WipeState {
 
 /// Images a textured draw samples: the previous image (for wipes), the current one, and an
 /// optional detail patch. Each is an index into [`Assets::images`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {
     pub previous: usize,
     pub current: usize,
@@ -344,6 +357,11 @@ pub struct Binding {
 }
 
 /// Decoded images and the layout of everything that uses them.
+#[derive(Debug)]
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "slots and overlay hold private precomputed indices while images and bindings are consumed by the renderer"
+)]
 pub struct Assets {
     pub images: Vec<RgbaImage>,
     pub bindings: Vec<Binding>,
@@ -360,6 +378,12 @@ impl Assets {
 }
 
 impl Stage {
+    /// Reads, deserializes, and validates a stage JSON file from `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if reading or parsing fails, or if [`Stage::validate`] rejects the
+    /// stage definition.
     pub fn load(path: &Path) -> Result<Self, StageError> {
         let stage: Self = serde_json::from_str(&std::fs::read_to_string(path)?)?;
         stage.validate()?;
@@ -374,6 +398,12 @@ impl Stage {
         self.px_scale *= factor;
     }
 
+    /// Validates dimensions, FPS, duration, surfaces, tracks, and overlay items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] describing the first invalid dimension, surface, texture, overlay,
+    /// or track encountered.
     pub fn validate(&self) -> Result<(), StageError> {
         if self.width < 64 || self.height < 64 {
             return Err(StageError::InvalidDimensions {
@@ -387,17 +417,17 @@ impl Stage {
         if self.duration_sec.is_nan() || self.duration_sec <= 0.0 {
             return Err(StageError::InvalidDuration(self.duration_sec));
         }
-        let c = &self.camera;
+        let cam = &self.camera;
         let mut tracks: Vec<(String, &Track)> = vec![
-            ("camera.target[0]".into(), &c.target[0]),
-            ("camera.target[1]".into(), &c.target[1]),
-            ("camera.target[2]".into(), &c.target[2]),
-            ("camera.distance".into(), &c.distance),
-            ("camera.elevation_deg".into(), &c.elevation_deg),
-            ("camera.azimuth_deg".into(), &c.azimuth_deg),
-            ("camera.roll_deg".into(), &c.roll_deg),
-            ("camera.focal_mm".into(), &c.focal_mm),
-            ("camera.aperture".into(), &c.aperture),
+            ("camera.target[0]".into(), &cam.target[0]),
+            ("camera.target[1]".into(), &cam.target[1]),
+            ("camera.target[2]".into(), &cam.target[2]),
+            ("camera.distance".into(), &cam.distance),
+            ("camera.elevation_deg".into(), &cam.elevation_deg),
+            ("camera.azimuth_deg".into(), &cam.azimuth_deg),
+            ("camera.roll_deg".into(), &cam.roll_deg),
+            ("camera.focal_mm".into(), &cam.focal_mm),
+            ("camera.aperture".into(), &cam.aperture),
         ];
         if let Some(pool) = &self.pool {
             tracks.push(("pool.radius".into(), &pool.radius));
@@ -405,7 +435,7 @@ impl Stage {
         for s in &self.surfaces {
             let invalid = |problem: &str| StageError::InvalidSurface {
                 surface: s.name.clone(),
-                problem: problem.to_string(),
+                problem: problem.to_owned(),
             };
             if s.size.iter().any(|v| v.is_nan() || *v <= 0.0) {
                 return Err(invalid("size must be positive"));
@@ -427,8 +457,14 @@ impl Stage {
                         return Err(invalid("wipe duration must be positive"));
                     }
                     if let Some(d) = &v.detail {
-                        let [l, t, r, b] = d.rect;
-                        if !(0.0 <= l && l < r && r <= 1.0 && 0.0 <= t && t < b && b <= 1.0) {
+                        let [left, top, right, bottom] = d.rect;
+                        if !(0.0 <= left
+                            && left < right
+                            && right <= 1.0
+                            && 0.0 <= top
+                            && top < bottom
+                            && bottom <= 1.0)
+                        {
                             return Err(invalid("detail rect must lie inside the surface"));
                         }
                     }
@@ -462,6 +498,7 @@ impl Stage {
         Ok(())
     }
 
+    #[must_use]
     pub fn total_frames(&self) -> u32 {
         (self.duration_sec * self.fps as f32).round() as u32
     }
@@ -469,6 +506,11 @@ impl Stage {
     /// Decodes every distinct image once (in parallel), rasterizes SVGs (surface SVGs at
     /// `svg_scale` times their size) and lays out the overlay. Relative paths resolve against
     /// `base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError`] if any font, texture image, SVG, or overlay element fails to load
+    /// or rasterize.
     pub fn prepare(&self, base: &Path, svg_scale: f32) -> Result<Assets, StageError> {
         let raster = Raster::new(base, &self.fonts)?;
         let mut paths: Vec<PathBuf> = Vec::new();
@@ -530,6 +572,7 @@ impl Stage {
         })
     }
 
+    #[must_use]
     pub fn frame(&self, index: u32, assets: &Assets) -> Frame {
         let t = index as f32 / self.fps as f32;
         let view = self.view_at(t);
@@ -537,7 +580,7 @@ impl Stage {
             .surfaces
             .iter()
             .enumerate()
-            .map(|(i, s)| self.quad(i, s, t, &view, assets))
+            .map(|(i, s)| Self::quad(i, s, t, &view, assets))
             .collect();
         let mut sprites = Vec::new();
         for item in &assets.overlay {
@@ -552,7 +595,7 @@ impl Stage {
         }
     }
 
-    fn quad(&self, i: usize, s: &Surface, t: f32, view: &View, assets: &Assets) -> Quad {
+    fn quad(i: usize, s: &Surface, t: f32, view: &View, assets: &Assets) -> Quad {
         let (paint, wipe, detail) = match &s.fill {
             Fill::Color { color } => (Paint::Color(color.linear()), None, None),
             Fill::Textures { textures } => {
@@ -599,6 +642,7 @@ impl Stage {
         }
     }
 
+    #[must_use]
     pub fn view_at(&self, t: f32) -> View {
         let c = &self.camera;
         let target = c.target.clone().map(|v| v.at(t));
@@ -645,9 +689,13 @@ fn decode_all(
     paths: &[PathBuf],
     svg_scale: f32,
 ) -> Result<Vec<RgbaImage>, StageError> {
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let workers = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let chunk = paths.len().div_ceil(workers).max(1);
     let decoded: Vec<Result<RgbaImage, StageError>> = std::thread::scope(|scope| {
+        #[expect(
+            clippy::needless_collect,
+            reason = "spawn every worker thread before joining so batches decode in parallel"
+        )]
         let handles: Vec<_> = paths
             .chunks(chunk)
             .map(|batch| {
@@ -668,7 +716,14 @@ fn decode_all(
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().expect("texture decode thread panicked"))
+            .flat_map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    vec![Err(StageError::Texture {
+                        path: PathBuf::new(),
+                        source: "texture decode thread panicked".into(),
+                    })]
+                })
+            })
             .collect()
     });
     decoded.into_iter().collect()
@@ -766,7 +821,7 @@ mod tests {
             "target projects to the center"
         );
         assert!((z - 5.0).abs() < 1e-4, "target sits at the focus distance");
-        assert!((view.position[1] - 5.0 * 60f32.to_radians().sin()).abs() < 1e-5);
+        assert!((view.position[1] - 5.0 * 60_f32.to_radians().sin()).abs() < 1e-5);
         let (x_right, ..) = project(&view, [4.0, 0.0, 0.0]);
         assert!(x_right > 0.0, "+X appears right of center at azimuth 0");
         let (_, y_far, _) = project(&view, [3.0, 0.0, -1.0]);
@@ -839,23 +894,23 @@ mod tests {
     #[test]
     fn rejects_keys_out_of_order_textures_not_starting_at_zero_and_bad_details() {
         let unordered = TWO_PAGES.replace("[[0, 0], [2, 3]]", "[[2, 0], [1, 3]]");
-        let s: Stage = serde_json::from_str(&unordered).unwrap();
+        let unordered_stage: Stage = serde_json::from_str(&unordered).unwrap();
         assert!(matches!(
-            s.validate(),
+            unordered_stage.validate(),
             Err(StageError::UnorderedKeys { index: 1, .. })
         ));
 
         let late = TWO_PAGES.replace(r#"{ "src": "en.png","#, r#"{ "from": 1, "src": "en.png","#);
-        let s: Stage = serde_json::from_str(&late).unwrap();
+        let late_stage: Stage = serde_json::from_str(&late).unwrap();
         assert!(matches!(
-            s.validate(),
+            late_stage.validate(),
             Err(StageError::UnorderedTextures { .. })
         ));
 
         let outside = TWO_PAGES.replace("[0, 0, 0.2, 0.6]", "[0, 0, 1.2, 0.6]");
-        let s: Stage = serde_json::from_str(&outside).unwrap();
+        let outside_stage: Stage = serde_json::from_str(&outside).unwrap();
         assert!(matches!(
-            s.validate(),
+            outside_stage.validate(),
             Err(StageError::InvalidSurface { .. })
         ));
     }

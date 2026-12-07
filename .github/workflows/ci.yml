@@ -1,0 +1,189 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly supply-chain and advisory re-check (Mondays 06:00 UTC)
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  checks:
+    name: Format, Lint, Docs & Supply Chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install analysis tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall,cargo-deny,cargo-hack,cargo-shear,cargo-vet,taplo,typos
+
+      - name: Install jscpd
+        run: cargo binstall -y jscpd
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check TOML formatting
+        run: taplo fmt --check
+
+      - name: Check spelling
+        run: typos
+
+      - name: Check copy-paste duplication
+        run: jscpd crates/
+
+      - name: Check unused dependencies
+        run: cargo shear
+
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo deny --locked check
+
+      - name: Check supply-chain audits
+        run: cargo vet --locked
+
+      - name: Run strict Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Build workspace documentation
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Check feature powerset
+        run: cargo hack check --workspace --feature-powerset --locked
+
+  test-linux:
+    name: Tests & Auditable Build (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install test and build tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-auditable
+
+      - name: Run CPU-crate tests (nextest)
+        run: >-
+          cargo nextest run --profile ci --locked
+          -p understudy-build-device
+          -p understudy-build-optics
+          -p understudy-build-chrome
+          -p understudy-build-stage
+          -p understudy-build-qc
+          -p understudy-build-studio
+
+      - name: Run doc tests
+        run: cargo test --workspace --doc --locked
+
+      - name: Build auditable release binary
+        run: cargo auditable build --release --locked --bin studio
+
+  test-macos-gpu:
+    name: Full Workspace & GPU Tests (macOS Metal)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Run full workspace tests including Metal GPU suite
+        run: cargo nextest run --profile ci --workspace --locked
+
+      - name: Run doc tests
+        run: cargo test --workspace --doc --locked
+
+  mutants:
+    name: Diff Mutation Testing
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository with base history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest and cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-mutants
+
+      - name: Compute PR diff
+        run: git diff "origin/${{ github.base_ref }}...HEAD" > pr.diff
+
+      - name: Run mutation tests on touched CPU-crate code
+        shell: bash
+        run: |
+          set +e
+          cargo mutants --in-diff pr.diff --no-shuffle \
+            -p understudy-build-device \
+            -p understudy-build-optics \
+            -p understudy-build-chrome \
+            -p understudy-build-stage \
+            -p understudy-build-qc \
+            -- --locked
+          status=$?
+          set -e
+
+          if [[ -f mutants.out/missed.txt && -s mutants.out/missed.txt ]]; then
+            missed=$(wc -l < mutants.out/missed.txt | tr -d ' ')
+            echo "### Surviving mutants (${missed})" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat mutants.out/missed.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::${missed} mutant(s) survived on touched lines (see Job Summary)."
+          fi
+
+          # Fail on build, baseline, or timeout errors; surface surviving mutants (exit 2) as warnings.
+          if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+            exit "$status"
+          fi

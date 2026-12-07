@@ -3,6 +3,7 @@ name = "understudy-build-studio"
 description = "Composable CLI for capturing, framing, photographing, filming, and verifying software visuals."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -14,7 +15,6 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 image.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 understudy-build-chrome.workspace = true
@@ -23,3 +23,6 @@ understudy-build-lens.workspace = true
 understudy-build-optics.workspace = true
 understudy-build-qc.workspace = true
 understudy-build-stage.workspace = true
+
+[lints]
+workspace = true
