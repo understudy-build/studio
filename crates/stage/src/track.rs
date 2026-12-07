@@ -22,6 +22,7 @@ impl From<f32> for Track {
 }
 
 impl Track {
+    #[must_use]
     pub fn at(&self, t: f32) -> f32 {
         let keys = match self {
             Self::Const(v) => return *v,
@@ -54,11 +55,12 @@ impl Track {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         matches!(self, Self::Keys(keys) if keys.is_empty())
     }
 }
 
+#[must_use]
 pub fn ease_in_out_cubic(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     if x < 0.5 {

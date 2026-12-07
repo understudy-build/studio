@@ -1,0 +1,11 @@
+{
+  "threshold": 2.5,
+  "minTokens": 70,
+  "minLines": 10,
+  "format": ["rust"],
+  "reporters": ["console"],
+  "ignore": [
+    "target/**",
+    "supply-chain/**"
+  ]
+}

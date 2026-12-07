@@ -1,4 +1,4 @@
-pub const MIPMAP_WGSL: &str = r#"
+pub(crate) const MIPMAP_WGSL: &str = "
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -25,9 +25,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   return textureSample(src_tex, src_samp, in.uv);
 }
-"#;
+";
 
-pub const SCENE_WGSL: &str = r#"
+pub(crate) const SCENE_WGSL: &str = "
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -702,9 +702,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   );
   return vec4<f32>(best_col, signed_coc);
 }
-"#;
+";
 
-pub const DOWNSAMPLE_MIPS_WGSL: &str = r#"
+pub(crate) const DOWNSAMPLE_MIPS_WGSL: &str = "
 @group(0) @binding(0) var mip0: texture_2d<f32>;
 @group(0) @binding(1) var mip1: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var mip2: texture_storage_2d<rgba16float, write>;
@@ -809,9 +809,9 @@ fn downsample(
     }
   }
 }
-"#;
+";
 
-pub const DOF_HALF_WGSL: &str = r#"
+pub(crate) const DOF_HALF_WGSL: &str = "
 struct DofHalfUniforms {
   full_res: vec2<f32>,
   half_res: vec2<f32>,
@@ -907,9 +907,9 @@ fn dof_half(@builtin(global_invocation_id) gid: vec3<u32>) {
   let blend_alpha = smoothstep(0.65, 2.4, max_near_coc);
   textureStore(dof_half_out, gid.xy, vec4<f32>(dof_col, blend_alpha));
 }
-"#;
+";
 
-pub const FINISH_PACK_WGSL: &str = r#"
+pub(crate) const FINISH_PACK_WGSL: &str = "
 struct FinishPackUniforms {
   res: vec2<f32>,
   frame_seed: f32,
@@ -1092,9 +1092,9 @@ fn finish_and_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_words[u.v_word_offset + idx] = v_pack;
   }
 }
-"#;
+";
 
-pub const FINISH_RGBA_WGSL: &str = r#"
+pub(crate) const FINISH_RGBA_WGSL: &str = "
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
@@ -1196,9 +1196,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
   return vec4<f32>(over_finished(srgb, vec2<i32>(in.pos.xy)), 1.0);
 }
-"#;
+";
 
-pub const STAGE_WGSL: &str = r#"
+pub(crate) const STAGE_WGSL: &str = "
 struct View {
   position: vec4<f32>,  // xyz = camera position, w = tan(vfov / 2)
   right: vec4<f32>,     // xyz = right, w = aspect
@@ -1327,9 +1327,9 @@ fn fs_main(in: VsOut) -> Out {
   out.coc = vec4<f32>(coc, 0.0, 0.0, a);
   return out;
 }
-"#;
+";
 
-pub const SPRITE_WGSL: &str = r#"
+pub(crate) const SPRITE_WGSL: &str = "
 struct Sprite {
   rect: vec4<f32>,    // x0, y0, x1, y1 in output pixels
   color: vec4<f32>,   // linear rgb, w = 1 when textured
@@ -1402,9 +1402,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let a = texel.a * sprite.params.x;
   return vec4<f32>(srgb_encode(texel.rgb) * a, a);
 }
-"#;
+";
 
-pub const STAGE_PACK_WGSL: &str = r#"
+pub(crate) const STAGE_PACK_WGSL: &str = "
 @group(0) @binding(0) var color_tex: texture_2d<f32>;
 @group(0) @binding(1) var coc_tex: texture_2d<f32>;
 
@@ -1424,4 +1424,4 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let p = vec2<i32>(pos.xy);
   return vec4<f32>(textureLoad(color_tex, p, 0).rgb, textureLoad(coc_tex, p, 0).r);
 }
-"#;
+";

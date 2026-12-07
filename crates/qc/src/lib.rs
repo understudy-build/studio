@@ -1,8 +1,11 @@
+//! Automated screen-fill, legibility, cut-blink, and contact-sheet verification for software films
+//! and photos.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use image::{GenericImage, RgbaImage};
+use image::{GenericImage as _, RgbaImage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use understudy_build_optics::ThemeMode;
@@ -37,23 +40,25 @@ pub struct ScreenFillReport {
 
 /// Checks whether the outer `border_fraction` (default 0.02 = 2%) of a frame looks like screen content
 /// rather than a bright room corner or dead black bezel leak.
+#[must_use]
 pub fn check_screen_fill(img: &RgbaImage, border_fraction: f32) -> ScreenFillReport {
     let w = img.width();
     let h = img.height();
     let bx = ((w as f32 * border_fraction).round() as u32).max(2);
     let by = ((h as f32 * border_fraction).round() as u32).max(2);
 
-    let mut border_sum = 0.0f64;
-    let mut border_n = 0u64;
-    let mut inner_sum = 0.0f64;
-    let mut inner_n = 0u64;
-    let mut corner_outliers = 0u64;
-    let mut corner_n = 0u64;
+    let mut border_sum = 0.0_f64;
+    let mut border_n = 0_u64;
+    let mut inner_sum = 0.0_f64;
+    let mut inner_n = 0_u64;
+    let mut corner_outliers = 0_u64;
+    let mut corner_n = 0_u64;
 
     for y in (0..h).step_by(2) {
         for x in (0..w).step_by(2) {
             let p = img.get_pixel(x, y);
-            let luma = 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+            let luma =
+                0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
             let on_border = x < bx || x >= w - bx || y < by || y >= h - by;
             if on_border {
                 border_sum += luma;
@@ -76,7 +81,8 @@ pub fn check_screen_fill(img: &RgbaImage, border_fraction: f32) -> ScreenFillRep
         for y in cy..(cy + ch) {
             for x in cx..(cx + cw) {
                 let p = img.get_pixel(x, y);
-                let luma = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+                let luma =
+                    0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]);
                 if (luma - mean_inner).abs() > 110.0 && luma > 160.0 {
                     corner_outliers += 1;
                 }
@@ -87,7 +93,7 @@ pub fn check_screen_fill(img: &RgbaImage, border_fraction: f32) -> ScreenFillRep
     let bright_corner_ratio = corner_outliers as f32 / corner_n.max(1) as f32;
     let passed = bright_corner_ratio < 0.08;
     let note = if passed {
-        "outer 2% border consistent with screen content".to_string()
+        "outer 2% border consistent with screen content".to_owned()
     } else {
         format!(
             "possible backdrop leak in frame corners ({:.1}% bright outlier pixels)",
@@ -116,16 +122,18 @@ pub struct LegibilityReport {
 }
 
 /// Measures luminance separation and highlight clipping per `photographing-software` §6.
+#[must_use]
 pub fn check_legibility(img: &RgbaImage, theme: ThemeMode) -> LegibilityReport {
-    let mut hist = [0u64; 256];
-    let mut total = 0u64;
-    let mut clipped = 0u64;
+    let mut hist = [0_u64; 256];
+    let mut total = 0_u64;
+    let mut clipped = 0_u64;
     for y in (0..img.height()).step_by(2) {
         for x in (0..img.width()).step_by(2) {
             let p = img.get_pixel(x, y);
-            let luma = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32)
-                .round()
-                .clamp(0.0, 255.0) as usize;
+            let luma =
+                (0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]))
+                    .round()
+                    .clamp(0.0, 255.0) as usize;
             hist[luma] += 1;
             if luma >= 253 {
                 clipped += 1;
@@ -136,7 +144,7 @@ pub fn check_legibility(img: &RgbaImage, theme: ThemeMode) -> LegibilityReport {
 
     let pct = |q: f64| -> u8 {
         let target = (total as f64 * q) as u64;
-        let mut acc = 0u64;
+        let mut acc = 0_u64;
         for (i, &c) in hist.iter().enumerate() {
             acc += c;
             if acc >= target {
@@ -193,6 +201,11 @@ impl Default for ContactSheetOptions {
 }
 
 /// Tiles frames into a single contact-sheet PNG for visual inspection.
+///
+/// # Errors
+///
+/// Returns [`QcError::EmptyFrames`] if `frames` is empty or [`QcError::Image`] if compositing
+/// fails.
 pub fn build_contact_sheet(
     frames: &[RgbaImage],
     options: ContactSheetOptions,
@@ -299,6 +312,15 @@ struct FfprobeFormat {
 }
 
 /// Runs `ffprobe`, `signalstats`, and `tblend=all_mode=difference` against an encoded MP4.
+///
+/// # Errors
+///
+/// Returns [`QcError`] if `ffprobe` or `ffmpeg` fails, JSON/stats output cannot be parsed, or
+/// temporary files cannot be read or written.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential video probe, filter-graph pass, and threshold evaluation"
+)]
 pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQcReport, QcError> {
     let probe_out = Command::new("ffprobe")
         .args([
@@ -328,11 +350,14 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
     let parsed: FfprobeOut = serde_json::from_slice(&probe_out.stdout)?;
     let stream = parsed.streams.first().ok_or_else(|| QcError::ToolFailed {
         tool: "ffprobe",
-        message: "no video stream found".to_string(),
+        message: "no video stream found".to_owned(),
     })?;
 
     let tmp_dir = std::env::temp_dir().join(format!("understudy-qc-{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|source| QcError::Io {
+        path: tmp_dir.clone(),
+        source,
+    })?;
     let luma_path = tmp_dir.join("luma.txt");
     let diff_path = tmp_dir.join("diff.txt");
 
@@ -364,7 +389,7 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
 
     let yavgs = parse_yavg_file(&luma_path)?;
     let diffs = parse_yavg_file(&diff_path)?;
-    let _ = fs::remove_dir_all(&tmp_dir);
+    drop(fs::remove_dir_all(&tmp_dir));
 
     let frames = stream
         .nb_frames
@@ -384,8 +409,8 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let mut max_non_cut = 0.0f32;
-    let mut max_non_cut_frame = 0u32;
+    let mut max_non_cut = 0.0_f32;
+    let mut max_non_cut_frame = 0_u32;
     let mut blinks = Vec::new();
     let mut cuts = Vec::new();
 
@@ -402,8 +427,7 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
             if i >= 2 && (yavgs[i - 1] - yavgs[i - 2]).abs() > config.max_non_cut_luma_step {
                 blinks.push(fi - 1);
             }
-            if i + 1 < yavgs.len()
-                && (yavgs[i + 1] - yavgs[i]).abs() > config.max_non_cut_luma_step
+            if i + 1 < yavgs.len() && (yavgs[i + 1] - yavgs[i]).abs() > config.max_non_cut_luma_step
             {
                 blinks.push(fi + 1);
             }
@@ -416,10 +440,7 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
     let mut stray_jump_frames = Vec::new();
     for (i, &d) in diffs.iter().enumerate() {
         let fi = (i + 1) as u32;
-        let near_cut = config
-            .planned_cuts
-            .iter()
-            .any(|&c| fi.abs_diff(c) <= 1);
+        let near_cut = config.planned_cuts.iter().any(|&c| fi.abs_diff(c) <= 1);
         if !near_cut && d > config.max_stray_diff_yavg {
             stray_jump_frames.push(fi);
         }
@@ -427,11 +448,11 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
 
     if let Some(sheet_out) = &config.contact_sheet_out {
         let mut picks = Vec::new();
-        let mut boundaries = vec![0u32];
+        let mut boundaries = vec![0_u32];
         boundaries.extend(config.planned_cuts.iter().copied());
         boundaries.push(frames);
         for w in boundaries.windows(2) {
-            picks.push((w[0] + w[1]) / 2);
+            picks.push(u32::midpoint(w[0], w[1]));
         }
         if let Some(&first_cut) = config.planned_cuts.first() {
             picks.push(first_cut.saturating_sub(1));

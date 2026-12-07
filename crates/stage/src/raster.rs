@@ -16,7 +16,7 @@ pub(crate) struct Raster {
 
 impl Raster {
     /// System fonts plus `fonts` (TTF or OTF files), resolved against `base`.
-    pub fn new(base: &Path, fonts: &[PathBuf]) -> Result<Self, StageError> {
+    pub(crate) fn new(base: &Path, fonts: &[PathBuf]) -> Result<Self, StageError> {
         let mut db = usvg::fontdb::Database::new();
         db.load_system_fonts();
         for font in fonts {
@@ -32,7 +32,7 @@ impl Raster {
     }
 
     /// A PNG or JPEG as is, or an SVG at `scale` times its own size.
-    pub fn file(&self, path: &Path, scale: f32) -> Result<RgbaImage, BoxError> {
+    pub(crate) fn file(&self, path: &Path, scale: f32) -> Result<RgbaImage, BoxError> {
         if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
@@ -40,7 +40,7 @@ impl Raster {
             let svg = std::fs::read_to_string(path)?;
             let tree = self.parse(&svg, path.parent())?;
             let size = tree.size();
-            self.render(
+            Self::render(
                 &tree,
                 (size.width() * scale).round() as u32,
                 (size.height() * scale).round() as u32,
@@ -51,7 +51,7 @@ impl Raster {
     }
 
     /// An SVG document drawn into exactly `width` x `height` pixels.
-    pub fn svg(
+    pub(crate) fn svg(
         &self,
         svg: &str,
         resources: Option<&Path>,
@@ -59,19 +59,19 @@ impl Raster {
         height: u32,
     ) -> Result<RgbaImage, BoxError> {
         let tree = self.parse(svg, resources)?;
-        self.render(&tree, width, height)
+        Self::render(&tree, width, height)
     }
 
     fn parse(&self, svg: &str, resources: Option<&Path>) -> Result<usvg::Tree, BoxError> {
         let options = usvg::Options {
             resources_dir: resources.map(Path::to_path_buf),
-            fontdb: self.fontdb.clone(),
+            fontdb: Arc::clone(&self.fontdb),
             ..Default::default()
         };
         Ok(usvg::Tree::from_str(svg, &options)?)
     }
 
-    fn render(&self, tree: &usvg::Tree, width: u32, height: u32) -> Result<RgbaImage, BoxError> {
+    fn render(tree: &usvg::Tree, width: u32, height: u32) -> Result<RgbaImage, BoxError> {
         let (width, height) = (width.max(1), height.max(1));
         let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or("image too large")?;
         let size = tree.size();
@@ -86,11 +86,11 @@ impl Raster {
             let a = px[3];
             if a > 0 && a < 255 {
                 for c in &mut px[..3] {
-                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
+                    *c = ((u32::from(*c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
                 }
             }
         }
-        Ok(RgbaImage::from_raw(width, height, rgba).expect("pixmap size"))
+        RgbaImage::from_raw(width, height, rgba).ok_or_else(|| "pixmap size mismatch".into())
     }
 }
 

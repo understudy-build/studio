@@ -253,10 +253,21 @@ engine.render_stream_yuv(cameras, YuvFormat::Nv12, |_idx, _nv12_bytes| Ok(()))?;
 
 ## Development
 
+The workspace pins its Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml) (Edition 2024, resolver v3) and enforces workspace-wide `rustc`, `rustdoc`, and Clippy (`pedantic`, `nursery`, `cargo`, and curated `restriction` lints with `unsafe_code = "forbid"`) in [Cargo.toml](Cargo.toml).
+
+Install the local check binaries once (requires `just` and `cargo-binstall`), then run the full CI gate locally:
+
 ```bash
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+just setup-tools
+just ci
 ```
+
+Individual checks mirror [.github/workflows/ci.yml](.github/workflows/ci.yml):
+
+- Formatting & hygiene: `cargo fmt --all -- --check`, `taplo fmt --check`, `typos`, `jscpd crates/`
+- Static analysis & docs: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `cargo hack check --workspace --feature-powerset --locked`
+- Dependencies & supply chain: `cargo shear`, `cargo deny --locked check`, `cargo vet --locked`, `cargo auditable build --release --locked --bin studio`
+- Tests & mutations: `cargo nextest run --workspace --locked`, `cargo test --workspace --doc --locked`, `just mutants-diff`
 
 GPU tests in `understudy-build-lens` run headless against the system `wgpu` adapter and require a GPU or software Vulkan/Metal driver.
 

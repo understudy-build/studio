@@ -38,7 +38,7 @@ pub enum Tone {
 }
 
 impl Tone {
-    fn uniform(self) -> f32 {
+    const fn uniform(self) -> f32 {
         match self {
             Self::Film => 1.0,
             Self::Neutral => 0.0,
@@ -92,6 +92,7 @@ struct FinishPackUniforms {
     tone: f32,
 }
 
+#[derive(Debug)]
 struct YuvPacker {
     pipeline: wgpu::ComputePipeline,
     ubuf: wgpu::Buffer,
@@ -103,6 +104,7 @@ struct YuvPacker {
     v_word_offset: u32,
 }
 
+#[derive(Debug)]
 pub(crate) struct PostChain {
     width: u32,
     height: u32,
@@ -130,7 +132,11 @@ pub(crate) struct PostChain {
 impl PostChain {
     /// `overlay` is a premultiplied sRGB layer, the size of the output, laid over the finished
     /// picture; `None` means no overlay.
-    pub fn new(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential GPU texture, compute mipmap, DoF, finish, and staging-buffer setup"
+    )]
+    pub(crate) fn new(
         device: &wgpu::Device,
         lin_sampler: &wgpu::Sampler,
         width: u32,
@@ -155,7 +161,7 @@ impl PostChain {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
-            .create_view(&Default::default());
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let overlay = overlay.unwrap_or(&no_overlay);
         let w = width.max(32);
         let h = height.max(32);
@@ -227,13 +233,13 @@ impl PostChain {
 
         let dof_half_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dof-half-ubuf"),
-            size: std::mem::size_of::<DofHalfUniforms>() as u64,
+            size: size_of::<DofHalfUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let finish_rgba_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("finish-rgba-ubuf"),
-            size: std::mem::size_of::<FinishRgbaUniforms>() as u64,
+            size: size_of::<FinishRgbaUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -268,7 +274,7 @@ impl PostChain {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
-        let downsample_entries: Vec<wgpu::BindGroupEntry> = mip_views
+        let downsample_entries: Vec<wgpu::BindGroupEntry<'_>> = mip_views
             .iter()
             .enumerate()
             .map(|(i, view)| wgpu::BindGroupEntry {
@@ -389,7 +395,7 @@ impl PostChain {
         let padded_bytes_per_row = (w * 4).div_ceil(align) * align;
         let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback-staging"),
-            size: (padded_bytes_per_row * h) as u64,
+            size: u64::from(padded_bytes_per_row * h),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -407,6 +413,10 @@ impl PostChain {
             )
         });
 
+        #[expect(
+            clippy::expect_used,
+            reason = "SCENE_MIPS is constant 5, so mip_views always contains mip 0"
+        )]
         let target = mip_views.into_iter().next().expect("mip 0");
 
         Self {
@@ -432,11 +442,11 @@ impl PostChain {
         }
     }
 
-    pub fn dimensions(&self) -> (u32, u32) {
+    pub(crate) const fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    pub fn can_pack_yuv(&self) -> bool {
+    pub(crate) const fn can_pack_yuv(&self) -> bool {
         self.yuv_packer.is_some()
     }
 
@@ -465,7 +475,7 @@ impl PostChain {
                 self.half_height.div_ceil(16),
                 1,
             );
-        }
+        };
         {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dof-half-pass"),
@@ -483,7 +493,7 @@ impl PostChain {
 
     /// Renders one frame and returns packed `width * height * 4` RGBA8 bytes. `scene` writes its
     /// uniforms and records its pass into the target it is handed.
-    pub fn render_rgba(
+    pub(crate) fn render_rgba(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -527,7 +537,7 @@ impl PostChain {
             rp.set_pipeline(&self.finish_rgba_pipeline);
             rp.set_bind_group(0, &self.finish_rgba_bg, &[]);
             rp.draw(0..3, 0..1);
-        }
+        };
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.final_tex,
@@ -554,12 +564,12 @@ impl PostChain {
         let slice = self.staging_buf.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
+            drop(tx.send(res));
         });
-        let _ = device.poll(wgpu::PollType::Wait {
+        drop(device.poll(wgpu::PollType::Wait {
             submission_index: sub,
             timeout: None,
-        });
+        }));
         rx.recv()
             .map_err(|e| LensError::Readback(e.to_string()))?
             .map_err(|e| LensError::Readback(e.to_string()))?;
@@ -569,7 +579,7 @@ impl PostChain {
             .map_err(|e| LensError::Readback(e.to_string()))?;
         let unpadded = (self.width * 4) as usize;
         let padded = self.padded_bytes_per_row as usize;
-        let mut out = vec![0u8; unpadded * self.height as usize];
+        let mut out = vec![0_u8; unpadded * self.height as usize];
         for y in 0..self.height as usize {
             out[y * unpadded..(y + 1) * unpadded]
                 .copy_from_slice(&mapped[y * padded..y * padded + unpadded]);
@@ -582,18 +592,31 @@ impl PostChain {
     /// Pipelined 4-buffered render of fused BT.709 TV-range YUV420p or NV12 frames
     /// (`width * height * 3 / 2` bytes each). For every item, `scene` writes its uniforms, records
     /// its pass into the target it is handed, and returns the frame's [`FrameInfo`].
-    pub fn render_stream_yuv<T, F>(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pipelined 4-slot GPU ring submission and staging readback loop"
+    )]
+    pub(crate) fn render_stream_yuv<T, I, S, F>(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        items: impl IntoIterator<Item = T>,
+        items: I,
         format: YuvFormat,
-        mut scene: impl FnMut(&T, &mut wgpu::CommandEncoder, &wgpu::TextureView) -> FrameInfo,
+        mut scene: S,
         mut on_frame: F,
     ) -> Result<(), LensError>
     where
+        I: IntoIterator<Item = T>,
+        S: FnMut(&T, &mut wgpu::CommandEncoder, &wgpu::TextureView) -> FrameInfo,
         F: FnMut(u32, &[u8]) -> Result<(), LensError>,
     {
+        struct InFlight {
+            slot: usize,
+            frame_index: u32,
+            sub: Option<wgpu::SubmissionIndex>,
+            rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+        }
+
         let packer = self.yuv_packer.as_ref().ok_or_else(|| {
             LensError::Readback(format!(
                 "YUV GPU packing requires width%8==0 and height%2==0 (got {}x{})",
@@ -601,21 +624,15 @@ impl PostChain {
             ))
         })?;
         let packed_nv12 = match format {
-            YuvFormat::Planar420 => 0u32,
-            YuvFormat::Nv12 => 1u32,
+            YuvFormat::Planar420 => 0_u32,
+            YuvFormat::Nv12 => 1_u32,
         };
 
-        struct InFlight {
-            slot: usize,
-            frame_index: u32,
-            sub: Option<wgpu::SubmissionIndex>,
-            rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
-        }
-        let drain = |item: InFlight, on_frame: &mut F| -> Result<(), LensError> {
-            let _ = device.poll(wgpu::PollType::Wait {
+        let drain = |item: InFlight, emit: &mut F| -> Result<(), LensError> {
+            drop(device.poll(wgpu::PollType::Wait {
                 submission_index: item.sub,
                 timeout: None,
-            });
+            }));
             item.rx
                 .recv()
                 .map_err(|e| LensError::Readback(e.to_string()))?
@@ -626,17 +643,19 @@ impl PostChain {
                     .slice(..)
                     .get_mapped_range()
                     .map_err(|e| LensError::Readback(e.to_string()))?;
-                on_frame(item.frame_index, &mapped)?;
-            }
+                emit(item.frame_index, &mapped)?;
+            };
             staging.unmap();
             Ok(())
         };
 
         let mut in_flight: VecDeque<InFlight> = VecDeque::with_capacity(RING_SLOTS);
-        let mut next_slot = 0usize;
+        let mut next_slot = 0_usize;
         for item in items {
-            if in_flight.len() == RING_SLOTS {
-                drain(in_flight.pop_front().expect("ring full"), &mut on_frame)?;
+            if in_flight.len() == RING_SLOTS
+                && let Some(oldest) = in_flight.pop_front()
+            {
+                drain(oldest, &mut on_frame)?;
             }
             let slot = next_slot;
             next_slot = (next_slot + 1) % RING_SLOTS;
@@ -673,7 +692,7 @@ impl PostChain {
                     (self.height / 2).div_ceil(8),
                     1,
                 );
-            }
+            };
             enc.copy_buffer_to_buffer(
                 &packer.gpu_buf,
                 0,
@@ -687,7 +706,7 @@ impl PostChain {
             packer.staging_ring[slot]
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |res| {
-                    let _ = tx.send(res);
+                    drop(tx.send(res));
                 });
             in_flight.push_back(InFlight {
                 slot,
@@ -703,6 +722,10 @@ impl PostChain {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential compute pipeline, bind-group, and staging-ring construction for YUV packing"
+)]
 fn build_yuv_packer(
     device: &wgpu::Device,
     scene_col_full_view: &wgpu::TextureView,
@@ -712,15 +735,15 @@ fn build_yuv_packer(
     w: u32,
     h: u32,
 ) -> YuvPacker {
-    let y_bytes = (w * h) as u64;
-    let uv_bytes = ((w / 2) * (h / 2)) as u64;
+    let y_bytes = u64::from(w * h);
+    let uv_bytes = u64::from((w / 2) * (h / 2));
     let frame_bytes = y_bytes + uv_bytes * 2;
     let u_word_offset = (y_bytes / 4) as u32;
     let v_word_offset = ((y_bytes + uv_bytes) / 4) as u32;
 
     let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("finish-pack-ubuf"),
-        size: std::mem::size_of::<FinishPackUniforms>() as u64,
+        size: size_of::<FinishPackUniforms>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
