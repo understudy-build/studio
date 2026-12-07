@@ -13,7 +13,8 @@ use understudy_build_chrome::{
 };
 use understudy_build_device::{ChassisFinish, DeviceError, DeviceId, FrameSvgOptions};
 use understudy_build_lens::{
-    GpuContext, HdriError, HdriImage, LensConfig, LensEngine, LensError, YuvFormat, write_rgb24,
+    Finish, GpuContext, HdriError, HdriImage, LensConfig, LensEngine, LensError, StageEngine, Tone,
+    YuvFormat, write_rgb24,
 };
 use understudy_build_optics::{
     EasingKind, HandheldSpec, OpticsError, ParamCurve, PhotoRecipe, PhotoRecipeOptions, ShotList,
@@ -23,6 +24,7 @@ use understudy_build_qc::{
     ContactSheetOptions, QcError, VideoQcConfig, build_contact_sheet, check_legibility,
     check_screen_fill, verify_video,
 };
+use understudy_build_stage::{Stage, StageError};
 
 #[derive(Debug, Error)]
 enum CliError {
@@ -38,6 +40,8 @@ enum CliError {
     Hdri(#[from] HdriError),
     #[error("{0}")]
     Qc(#[from] QcError),
+    #[error("{0}")]
+    Stage(#[from] StageError),
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
     #[error("json error: {0}")]
@@ -95,6 +99,14 @@ impl From<CliFit> for MediaFit {
             CliFit::Contain => MediaFit::Contain,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliTone {
+    /// Colors pass through unchanged.
+    Neutral,
+    /// Soft highlight shoulder, warm tint and lifted black.
+    Film,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -294,6 +306,41 @@ enum Commands {
         #[arg(long)]
         raw: bool,
     },
+    /// Render a stage (a set of flat surfaces filmed by an orbit camera): review frames with
+    /// --at, or the whole film to an MP4 with --out.
+    Stage {
+        stage: PathBuf,
+        /// Times in seconds to render as PNG review frames, e.g. --at 0,2.5,4
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        at: Vec<f32>,
+        /// Where review frames go (default: review/ next to the stage file).
+        #[arg(long)]
+        frames_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// An audio file to mux into the MP4 (encoded as AAC, trimmed to the picture).
+        #[arg(long)]
+        audio: Option<PathBuf>,
+        /// Multiplies the stage's width, height and blur cap (2 renders a 1080p stage at 4K).
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        /// Surface SVGs rasterize at this multiple of their own size (times --scale).
+        #[arg(long, default_value_t = 2.0)]
+        svg_scale: f32,
+        #[arg(long, default_value_t = 0.01)]
+        grain: f32,
+        /// How much the corners darken (0 = none).
+        #[arg(long, default_value_t = 0.05)]
+        vignette: f32,
+        #[arg(long, value_enum, default_value_t = CliTone::Neutral)]
+        tone: CliTone,
+        #[arg(long, value_enum, default_value_t = CliEncoder::X264)]
+        encoder: CliEncoder,
+        #[arg(long, value_enum, default_value_t = CliPreset::Slow)]
+        preset: CliPreset,
+        #[arg(long, default_value_t = 14)]
+        crf: u8,
+    },
     /// Verify an encoded MP4 with ffprobe, signalstats, tblend, and optional contact sheet.
     Qc {
         video: PathBuf,
@@ -393,7 +440,15 @@ fn run() -> Result<(), CliError> {
             frames_dir,
             width,
             height,
-        } => cmd_preview(&shots, page, hdri, desk_tex, &out, frames_dir, (width, height)),
+        } => cmd_preview(
+            &shots,
+            page,
+            hdri,
+            desk_tex,
+            &out,
+            frames_dir,
+            (width, height),
+        ),
         Commands::Render {
             shots,
             page,
@@ -416,6 +471,43 @@ fn run() -> Result<(), CliError> {
             preset,
             crf,
             raw,
+        }),
+        Commands::Stage {
+            stage,
+            at,
+            frames_dir,
+            out,
+            audio,
+            scale,
+            svg_scale,
+            grain,
+            vignette,
+            tone,
+            encoder,
+            preset,
+            crf,
+        } => cmd_stage(StageArgs {
+            stage,
+            at,
+            frames_dir,
+            out,
+            audio,
+            scale,
+            svg_scale,
+            finish: Finish {
+                grain_strength: grain,
+                halation: 0.0,
+                vignette,
+                tone: match tone {
+                    CliTone::Neutral => Tone::Neutral,
+                    CliTone::Film => Tone::Film,
+                },
+            },
+            encode: Encode {
+                encoder,
+                preset,
+                crf,
+            },
         }),
         Commands::Qc {
             video,
@@ -506,7 +598,12 @@ fn cmd_stitch(manifest: &Path, out: &Path) -> Result<(), CliError> {
         fs::create_dir_all(parent)?;
     }
     img.save(out)?;
-    println!("stitched {}x{} -> {}", img.width(), img.height(), out.display());
+    println!(
+        "stitched {}x{} -> {}",
+        img.width(),
+        img.height(),
+        out.display()
+    );
     Ok(())
 }
 
@@ -675,10 +772,8 @@ fn cmd_photo(args: PhotoArgs) -> Result<(), CliError> {
         }
     }
 
-    let render_chassis = args.recipe.is_some()
-        || args.unclamped
-        || args.desk_tex.is_some()
-        || args.dist_h.is_some();
+    let render_chassis =
+        args.recipe.is_some() || args.unclamped || args.desk_tex.is_some() || args.dist_h.is_some();
 
     let tl = Timeline::build(list)?;
     let mut engine = build_engine(
@@ -748,7 +843,10 @@ fn resolve_asset_path(
         if p.is_absolute() {
             return Ok(p);
         }
-        return Ok(shots_path.parent().unwrap_or_else(|| Path::new(".")).join(p));
+        return Ok(shots_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(p));
     }
     Err(CliError::Usage(format!(
         "missing {flag_name}: pass --{flag_name} or set it in shots.json"
@@ -779,22 +877,24 @@ fn build_engine(tl: &Timeline, assets: EngineAssets<'_>) -> Result<LensEngine, C
                 None => HdriImage::synthetic_studio(256, 128),
             })
         });
-        let aux_h = s.spawn(|| -> Result<(Option<RgbaImage>, Option<RgbaImage>), CliError> {
-            let desk = match assets.desk_path {
-                Some(p) => Some(image::open(p)?.to_rgba8()),
-                None => None,
-            };
-            let chrome = if need_chrome {
-                Some(render_browser_chrome(&BrowserChromeSpec {
-                    domain,
-                    theme: chrome_theme,
-                    ..Default::default()
-                })?)
-            } else {
-                None
-            };
-            Ok((desk, chrome))
-        });
+        let aux_h = s.spawn(
+            || -> Result<(Option<RgbaImage>, Option<RgbaImage>), CliError> {
+                let desk = match assets.desk_path {
+                    Some(p) => Some(image::open(p)?.to_rgba8()),
+                    None => None,
+                };
+                let chrome = if need_chrome {
+                    Some(render_browser_chrome(&BrowserChromeSpec {
+                        domain,
+                        theme: chrome_theme,
+                        ..Default::default()
+                    })?)
+                } else {
+                    None
+                };
+                Ok((desk, chrome))
+            },
+        );
 
         let gpu = GpuContext::new();
         let page = page_h
@@ -859,13 +959,16 @@ fn cmd_preview(
             if p.is_absolute() {
                 p
             } else {
-                shots_path.parent().unwrap_or_else(|| Path::new(".")).join(p)
+                shots_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(p)
             }
         }),
     };
 
-    let render_chassis = desk_override.is_some()
-        || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
+    let render_chassis =
+        desk_override.is_some() || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
     let mut engine = build_engine(
         &tl,
         EngineAssets {
@@ -968,14 +1071,17 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
             if p.is_absolute() {
                 p
             } else {
-                args.shots.parent().unwrap_or_else(|| Path::new(".")).join(p)
+                args.shots
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(p)
             }
         }),
     };
 
     let dims = (tl.spec().width, tl.spec().height);
-    let render_chassis = args.desk_tex.is_some()
-        || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
+    let render_chassis =
+        args.desk_tex.is_some() || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
     let total = tl.total_frames();
 
     if args.raw {
@@ -1003,96 +1109,18 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     }
 
     let mp4_path = args.out.expect("checked above");
-    if let Some(parent) = mp4_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
 
     // Spawn ffmpeg concurrently with asset decode + GPU init so VideoToolbox/x264 session setup
     // overlaps with PNG/HDRI decoding and shader upload.
-    let can_pack_yuv = dims.0 >= 32 && dims.1 >= 32 && dims.0.is_multiple_of(8) && dims.1.is_multiple_of(2);
-    let size_arg = format!("{}x{}", dims.0, dims.1);
-    let fps_arg = tl.spec().fps.to_string();
-    let crf_arg = args.crf.to_string();
-    let vt_q = if args.crf <= 16 { "78" } else { "65" };
-    let yuv_fmt = match args.encoder {
-        CliEncoder::Videotoolbox => YuvFormat::Nv12,
-        CliEncoder::X264 => YuvFormat::Planar420,
+    let can_pack_yuv =
+        dims.0 >= 32 && dims.1 >= 32 && dims.0.is_multiple_of(8) && dims.1.is_multiple_of(2);
+    let encode = Encode {
+        encoder: args.encoder,
+        preset: args.preset,
+        crf: args.crf,
     };
-
-    let mut ff_args = vec![
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        if can_pack_yuv {
-            yuv_fmt.ffmpeg_pix_fmt()
-        } else {
-            "rgb24"
-        },
-        "-s",
-        &size_arg,
-        "-r",
-        &fps_arg,
-    ];
-    if can_pack_yuv {
-        ff_args.extend_from_slice(&[
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-i",
-            "-",
-        ]);
-    } else {
-        ff_args.extend_from_slice(&[
-            "-i",
-            "-",
-            "-vf",
-            "scale=in_range=full:out_range=tv,format=yuv420p",
-        ]);
-    }
-    match args.encoder {
-        CliEncoder::X264 => {
-            ff_args.extend_from_slice(&[
-                "-c:v",
-                "libx264",
-                "-preset",
-                args.preset.as_str(),
-                "-crf",
-                &crf_arg,
-            ]);
-        }
-        CliEncoder::Videotoolbox => {
-            ff_args.extend_from_slice(&["-c:v", "h264_videotoolbox", "-q:v", vt_q]);
-        }
-    }
-    ff_args.extend_from_slice(&[
-        "-pix_fmt",
-        "yuv420p",
-        "-color_range",
-        "tv",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-movflags",
-        "+faststart",
-    ]);
-
-    let mut ff = Command::new("ffmpeg")
-        .args(&ff_args)
-        .arg(&mp4_path)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+    let yuv_fmt = encode.yuv_format();
+    let mut ff = spawn_ffmpeg(&mp4_path, dims, tl.spec().fps, encode, can_pack_yuv, None)?;
 
     let mut engine = match build_engine(
         &tl,
@@ -1114,47 +1142,12 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     };
 
     if engine.can_pack_yuv() && can_pack_yuv {
-        let stdin = ff.stdin.take().expect("piped stdin");
-        let frame_len = (dims.0 * dims.1 * 3 / 2) as usize;
-        let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
-        let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
-        for _ in 0..6 {
-            let _ = tx_free.send(vec![0u8; frame_len]);
-        }
-        let writer_handle = std::thread::spawn(move || -> io::Result<()> {
-            let mut writer = BufWriter::with_capacity(frame_len.min(4 * 1024 * 1024), stdin);
-            while let Ok(buf) = rx_full.recv() {
-                writer.write_all(&buf)?;
-                let _ = tx_free.send(buf);
-            }
-            writer.flush()
-        });
-
         let cameras: Vec<_> = (0..total)
             .map(|f| tl.frame(f))
             .collect::<Result<Vec<_>, _>>()?;
-        engine.render_stream_yuv(cameras, yuv_fmt, |f, yuv_bytes| {
-            let mut buf = rx_free
-                .recv()
-                .map_err(|e| LensError::Readback(format!("writer closed early: {e}")))?;
-            buf.copy_from_slice(yuv_bytes);
-            tx_full
-                .send(buf)
-                .map_err(|e| LensError::Readback(format!("writer send failed: {e}")))?;
-            if (f + 1) % 60 == 0 || f + 1 == total {
-                eprintln!(
-                    "rendered {}/{total} frames ({:.2}s, {:.1} fps)",
-                    f + 1,
-                    t0.elapsed().as_secs_f32(),
-                    (f + 1) as f32 / t0.elapsed().as_secs_f32().max(0.01)
-                );
-            }
-            Ok(())
+        pipe_yuv(&mut ff, dims, total, t0, |on_frame| {
+            engine.render_stream_yuv(cameras, yuv_fmt, on_frame)
         })?;
-        drop(tx_full);
-        writer_handle
-            .join()
-            .map_err(|_| CliError::Usage("writer thread panicked".to_string()))??;
     } else {
         let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
         let stdin = ff.stdin.take().expect("piped stdin");
@@ -1225,6 +1218,278 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         t0.elapsed().as_secs_f32(),
         mp4_path.display()
     );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Encode {
+    encoder: CliEncoder,
+    preset: CliPreset,
+    crf: u8,
+}
+
+impl Encode {
+    fn yuv_format(self) -> YuvFormat {
+        match self.encoder {
+            CliEncoder::Videotoolbox => YuvFormat::Nv12,
+            CliEncoder::X264 => YuvFormat::Planar420,
+        }
+    }
+}
+
+/// Starts ffmpeg reading raw frames on stdin: GPU-packed YUV when `yuv_input`, else RGB24.
+/// `audio` is muxed in as AAC and trimmed to the picture.
+fn spawn_ffmpeg(
+    mp4_path: &Path,
+    dims: (u32, u32),
+    fps: u32,
+    encode: Encode,
+    yuv_input: bool,
+    audio: Option<&Path>,
+) -> Result<std::process::Child, CliError> {
+    if let Some(parent) = mp4_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let size_arg = format!("{}x{}", dims.0, dims.1);
+    let fps_arg = fps.to_string();
+    let crf_arg = encode.crf.to_string();
+    let vt_q = if encode.crf <= 16 { "78" } else { "65" };
+
+    let mut ff_args = vec![
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        if yuv_input {
+            encode.yuv_format().ffmpeg_pix_fmt()
+        } else {
+            "rgb24"
+        },
+        "-s",
+        &size_arg,
+        "-r",
+        &fps_arg,
+    ];
+    if yuv_input {
+        ff_args.extend_from_slice(&[
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-i",
+            "-",
+        ]);
+    } else {
+        ff_args.extend_from_slice(&[
+            "-i",
+            "-",
+            "-vf",
+            "scale=in_range=full:out_range=tv,format=yuv420p",
+        ]);
+    }
+    let audio_arg = audio.map(|a| a.to_string_lossy().into_owned());
+    if let Some(audio) = &audio_arg {
+        ff_args.extend_from_slice(&[
+            "-i",
+            audio,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+        ]);
+    }
+    match encode.encoder {
+        CliEncoder::X264 => {
+            ff_args.extend_from_slice(&[
+                "-c:v",
+                "libx264",
+                "-preset",
+                encode.preset.as_str(),
+                "-crf",
+                &crf_arg,
+            ]);
+        }
+        CliEncoder::Videotoolbox => {
+            ff_args.extend_from_slice(&["-c:v", "h264_videotoolbox", "-q:v", vt_q]);
+        }
+    }
+    ff_args.extend_from_slice(&[
+        "-pix_fmt",
+        "yuv420p",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-movflags",
+        "+faststart",
+    ]);
+
+    Ok(Command::new("ffmpeg")
+        .args(&ff_args)
+        .arg(mp4_path)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?)
+}
+
+/// Feeds GPU-packed YUV frames to ffmpeg's stdin from a writer thread, so encoding overlaps
+/// rendering. `render` streams frames into the callback it is handed.
+fn pipe_yuv(
+    ff: &mut std::process::Child,
+    dims: (u32, u32),
+    total: u32,
+    t0: Instant,
+    render: impl FnOnce(&mut dyn FnMut(u32, &[u8]) -> Result<(), LensError>) -> Result<(), LensError>,
+) -> Result<(), CliError> {
+    let stdin = ff.stdin.take().expect("piped stdin");
+    let frame_len = (dims.0 * dims.1 * 3 / 2) as usize;
+    let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+    let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+    for _ in 0..6 {
+        let _ = tx_free.send(vec![0u8; frame_len]);
+    }
+    let writer_handle = std::thread::spawn(move || -> io::Result<()> {
+        let mut writer = BufWriter::with_capacity(frame_len.min(4 * 1024 * 1024), stdin);
+        while let Ok(buf) = rx_full.recv() {
+            writer.write_all(&buf)?;
+            let _ = tx_free.send(buf);
+        }
+        writer.flush()
+    });
+
+    render(&mut |f, yuv_bytes| {
+        let mut buf = rx_free
+            .recv()
+            .map_err(|e| LensError::Readback(format!("writer closed early: {e}")))?;
+        buf.copy_from_slice(yuv_bytes);
+        tx_full
+            .send(buf)
+            .map_err(|e| LensError::Readback(format!("writer send failed: {e}")))?;
+        if (f + 1) % 60 == 0 || f + 1 == total {
+            eprintln!(
+                "rendered {}/{total} frames ({:.2}s, {:.1} fps)",
+                f + 1,
+                t0.elapsed().as_secs_f32(),
+                (f + 1) as f32 / t0.elapsed().as_secs_f32().max(0.01)
+            );
+        }
+        Ok(())
+    })?;
+    drop(tx_full);
+    writer_handle
+        .join()
+        .map_err(|_| CliError::Usage("writer thread panicked".to_string()))??;
+    Ok(())
+}
+
+struct StageArgs {
+    stage: PathBuf,
+    at: Vec<f32>,
+    frames_dir: Option<PathBuf>,
+    out: Option<PathBuf>,
+    audio: Option<PathBuf>,
+    scale: f32,
+    svg_scale: f32,
+    finish: Finish,
+    encode: Encode,
+}
+
+fn cmd_stage(args: StageArgs) -> Result<(), CliError> {
+    if args.at.is_empty() && args.out.is_none() {
+        return Err(CliError::Usage(
+            "pass --at <t,...> for review frames or --out <film.mp4>".to_string(),
+        ));
+    }
+    let t0 = Instant::now();
+    let mut stage = Stage::load(&args.stage)?;
+    stage.scale(args.scale);
+    stage.validate()?;
+    let dims = (stage.width, stage.height);
+    let base = args.stage.parent().unwrap_or_else(|| Path::new("."));
+
+    let mp4 = match &args.out {
+        Some(path) => {
+            let yuv = dims.0.is_multiple_of(8) && dims.1.is_multiple_of(2);
+            if !yuv {
+                return Err(CliError::Usage(format!(
+                    "MP4 output needs a width divisible by 8 and an even height (got {}x{})",
+                    dims.0, dims.1
+                )));
+            }
+            Some((
+                path,
+                spawn_ffmpeg(
+                    path,
+                    dims,
+                    stage.fps,
+                    args.encode,
+                    true,
+                    args.audio.as_deref(),
+                )?,
+            ))
+        }
+        None => None,
+    };
+
+    let gpu = std::thread::spawn(GpuContext::new);
+    let assets = stage.prepare(base, args.svg_scale * args.scale)?;
+    let gpu = gpu
+        .join()
+        .map_err(|_| CliError::Usage("GPU init thread panicked".to_string()))??;
+    let mut engine = StageEngine::new(gpu, &stage, &assets, args.finish)?;
+    eprintln!(
+        "loaded {} images and the GPU in {:.2}s",
+        assets.images.len(),
+        t0.elapsed().as_secs_f32()
+    );
+
+    if !args.at.is_empty() {
+        let dir = args
+            .frames_dir
+            .clone()
+            .unwrap_or_else(|| base.join("review"));
+        fs::create_dir_all(&dir)?;
+        for &t in &args.at {
+            let index = (t * stage.fps as f32).round() as u32;
+            let img = engine.render_image(&stage.frame(index, &assets))?;
+            let path = dir.join(format!("t{t}.png"));
+            img.save(&path)?;
+            println!("{}", path.display());
+        }
+    }
+
+    if let Some((path, mut ff)) = mp4 {
+        let total = stage.total_frames();
+        let frames = (0..total).map(|i| stage.frame(i, &assets));
+        let format = args.encode.yuv_format();
+        pipe_yuv(&mut ff, dims, total, t0, |on_frame| {
+            engine.render_stream_yuv(frames, format, on_frame)
+        })?;
+        let status = ff.wait()?;
+        if !status.success() {
+            return Err(CliError::Usage(format!("ffmpeg exited with {status}")));
+        }
+        println!(
+            "rendered {total} frames in {:.2}s -> {}",
+            t0.elapsed().as_secs_f32(),
+            path.display()
+        );
+    }
     Ok(())
 }
 

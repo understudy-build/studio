@@ -15,3 +15,7 @@ thiserror.workspace = true
 wgpu.workspace = true
 understudy-build-device.workspace = true
 understudy-build-optics.workspace = true
+understudy-build-stage.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

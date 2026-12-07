@@ -1420,9 +1420,11 @@ dependencies = [
  "bytemuck",
  "image",
  "pollster",
+ "serde_json",
  "thiserror",
  "understudy-build-device",
  "understudy-build-optics",
+ "understudy-build-stage",
  "wgpu",
 ]
 
@@ -1447,6 +1449,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "understudy-build-stage"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "resvg",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "understudy-build-studio"
 version = "0.1.0"
 dependencies = [
@@ -1460,6 +1473,7 @@ dependencies = [
  "understudy-build-lens",
  "understudy-build-optics",
  "understudy-build-qc",
+ "understudy-build-stage",
 ]
 
 [[package]]
