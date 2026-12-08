@@ -870,6 +870,22 @@ mod tests {
 
     #[test]
     fn probes_seeks_and_streams_real_mp4_via_ffmpeg() {
+        let has_ffmpeg = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let has_ffprobe = Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_ffmpeg || !has_ffprobe {
+            return;
+        }
+
         let dir = std::env::temp_dir().join(format!("studio-media-vid-{}", std::process::id()));
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).unwrap();

@@ -94,6 +94,9 @@ jobs:
         with:
           tool: nextest,cargo-auditable
 
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Run CPU-crate tests (nextest)
         run: >-
           cargo nextest run --profile ci --locked
@@ -156,6 +159,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-mutants
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Compute PR diff
         run: git diff "origin/${{ github.base_ref }}...HEAD" > pr.diff
