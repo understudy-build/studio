@@ -6,8 +6,8 @@
     reason = "CLI binary writes user-facing output and progress to stdout and stderr"
 )]
 
-use std::fs;
-use std::io::{self, BufWriter, Write as _};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -21,8 +21,8 @@ use understudy_build_chrome::{
 };
 use understudy_build_device::{ChassisFinish, DeviceError, DeviceId, FrameSvgOptions};
 use understudy_build_lens::{
-    Finish, GpuContext, HdriError, HdriImage, LensConfig, LensEngine, LensError, StageEngine, Tone,
-    YuvFormat, write_rgb24,
+    CompanionConfig, Finish, GpuContext, HdriError, HdriImage, LensConfig, LensEngine, LensError,
+    PipeConfig, PipeEngine, StageEngine, Tone, YuvFormat, write_rgb24,
 };
 use understudy_build_optics::{
     EasingKind, HandheldSpec, OpticsError, ParamCurve, PhotoRecipe, PhotoRecipeOptions, ShotList,
@@ -32,7 +32,11 @@ use understudy_build_qc::{
     ContactSheetOptions, QcError, VideoQcConfig, build_contact_sheet, check_legibility,
     check_screen_fill, verify_video,
 };
-use understudy_build_stage::{Stage, StageError};
+use understudy_build_stage::{
+    Assets, DynamicMedia, MediaError, MediaKind, MediaOptions, MediaStream, MotionStream,
+    MotionTrack, Overlay, Stage, StageError, Track, classify_media_path, list_sequence_frames,
+    validate_override_surfaces,
+};
 
 #[derive(Debug, Error)]
 enum CliError {
@@ -50,6 +54,8 @@ enum CliError {
     Qc(#[from] QcError),
     #[error("{0}")]
     Stage(#[from] StageError),
+    #[error("{0}")]
+    Media(#[from] MediaError),
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
     #[error("json error: {0}")]
@@ -259,6 +265,9 @@ enum Commands {
         f_number: Option<f32>,
         #[arg(long, default_value_t = 0.0)]
         scroll: f32,
+        /// Timestamp in seconds when --page is a video clip or frame sequence.
+        #[arg(long, default_value_t = 0.0)]
+        page_time: f32,
         #[arg(long, default_value_t = 2578.0)]
         page_height_pt: f32,
         #[arg(long)]
@@ -273,6 +282,12 @@ enum Commands {
         align_top: bool,
         #[arg(long)]
         unclamped: bool,
+        /// Optional companion device slug placed beside the primary device (e.g. iphone-18-pro).
+        #[arg(long)]
+        companion_device: Option<String>,
+        /// Screen image/video/sequence for --companion-device.
+        #[arg(long)]
+        companion_page: Option<PathBuf>,
     },
     /// Render start and end preview frames for every shot plus a contact sheet and QC summary.
     Preview {
@@ -301,6 +316,15 @@ enum Commands {
         hdri: Option<PathBuf>,
         #[arg(long)]
         desk_tex: Option<PathBuf>,
+        /// Optional transparent RGBA PNG, frame sequence, or alpha video composited in sRGB after finish.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Optional companion device slug placed beside the primary device (e.g. iphone-18-pro).
+        #[arg(long)]
+        companion_device: Option<String>,
+        /// Screen image/video/sequence for --companion-device.
+        #[arg(long)]
+        companion_page: Option<PathBuf>,
         #[arg(short, long)]
         out: Option<PathBuf>,
         #[arg(long)]
@@ -329,6 +353,12 @@ enum Commands {
         /// An audio file to mux into the MP4 (encoded as AAC, trimmed to the picture).
         #[arg(long)]
         audio: Option<PathBuf>,
+        /// Optional per-frame transform stream (NDJSON or JSON array file, or '-' for stdin).
+        #[arg(long)]
+        motion: Option<PathBuf>,
+        /// Optional transparent RGBA PNG, frame sequence, or alpha video composited in sRGB after finish.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
         /// Multiplies the stage's width, height and blur cap (2 renders a 1080p stage at 4K).
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
@@ -349,11 +379,62 @@ enum Commands {
         #[arg(long, default_value_t = 14)]
         crf: u8,
     },
+    /// Encode raw RGBA8 frames from stdin (or an image sequence / video) through GPU finish and
+    /// BT.709 NV12/YUV420p hardware encoding.
+    Pipe {
+        /// Frame sequence directory/pattern or video clip; omit (or pass '-') to read raw RGBA8
+        /// frames from stdin.
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Frame width in pixels (required when reading raw RGBA8 from stdin).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Frame height in pixels (required when reading raw RGBA8 from stdin).
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Optional transparent RGBA PNG, frame sequence, or alpha video composited in sRGB after finish.
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        /// Optional audio file to mux into the MP4 (encoded as AAC, trimmed to the picture).
+        #[arg(long)]
+        audio: Option<PathBuf>,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        web_out: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.0)]
+        grain: f32,
+        #[arg(long, default_value_t = 0.0)]
+        vignette: f32,
+        #[arg(long, default_value_t = 0.0)]
+        halation: f32,
+        #[arg(long)]
+        chromatic_aberration: bool,
+        #[arg(long, value_enum, default_value_t = CliTone::Neutral)]
+        tone: CliTone,
+        #[arg(long, value_enum, default_value_t = CliEncoder::X264)]
+        encoder: CliEncoder,
+        #[arg(long, value_enum, default_value_t = CliPreset::Slow)]
+        preset: CliPreset,
+        #[arg(long, default_value_t = 14)]
+        crf: u8,
+        /// Run studio QC verification on the output MP4 immediately after encoding.
+        #[arg(long)]
+        qc: bool,
+    },
     /// Verify an encoded MP4 with ffprobe, signalstats, tblend, and optional contact sheet.
     Qc {
         video: PathBuf,
         #[arg(long)]
         shots: Option<PathBuf>,
+        #[arg(long)]
+        stage: Option<PathBuf>,
+        #[arg(long)]
+        expected_frames: Option<u32>,
+        #[arg(long)]
+        expected_fps: Option<u32>,
         #[arg(long)]
         contact_sheet: Option<PathBuf>,
     },
@@ -422,6 +503,7 @@ fn run() -> Result<(), CliError> {
             dist_h,
             f_number,
             scroll,
+            page_time,
             page_height_pt,
             hdri_rot,
             domain,
@@ -429,6 +511,8 @@ fn run() -> Result<(), CliError> {
             no_chrome,
             align_top,
             unclamped,
+            companion_device,
+            companion_page,
         } => cmd_photo(&PhotoArgs {
             page,
             hdri,
@@ -450,6 +534,7 @@ fn run() -> Result<(), CliError> {
             dist_h,
             f_number,
             scroll,
+            page_time,
             page_height_pt,
             hdri_rot,
             domain,
@@ -457,6 +542,8 @@ fn run() -> Result<(), CliError> {
             no_chrome,
             align_top,
             unclamped,
+            companion_device,
+            companion_page,
         }),
         Commands::Preview {
             shots,
@@ -481,6 +568,9 @@ fn run() -> Result<(), CliError> {
             page,
             hdri,
             desk_tex,
+            overlay,
+            companion_device,
+            companion_page,
             out,
             web_out,
             encoder,
@@ -492,6 +582,9 @@ fn run() -> Result<(), CliError> {
             page,
             hdri,
             desk_tex,
+            overlay,
+            companion_device,
+            companion_page,
             out,
             web_out,
             encoder,
@@ -505,6 +598,8 @@ fn run() -> Result<(), CliError> {
             frames_dir,
             out,
             audio,
+            motion,
+            overlay,
             scale,
             svg_scale,
             grain,
@@ -519,6 +614,8 @@ fn run() -> Result<(), CliError> {
             frames_dir,
             out,
             audio,
+            motion,
+            overlay,
             scale,
             svg_scale,
             finish: Finish {
@@ -536,11 +633,65 @@ fn run() -> Result<(), CliError> {
                 crf,
             },
         }),
+        Commands::Pipe {
+            input,
+            width,
+            height,
+            fps,
+            overlay,
+            audio,
+            out,
+            web_out,
+            grain,
+            vignette,
+            halation,
+            chromatic_aberration,
+            tone,
+            encoder,
+            preset,
+            crf,
+            qc,
+        } => cmd_pipe(&PipeArgs {
+            input,
+            width,
+            height,
+            fps,
+            overlay,
+            audio,
+            out,
+            web_out,
+            finish: Finish {
+                grain_strength: grain,
+                halation,
+                vignette,
+                tone: match tone {
+                    CliTone::Neutral => Tone::Neutral,
+                    CliTone::Film => Tone::Film,
+                },
+            },
+            chromatic_aberration,
+            encode: Encode {
+                encoder,
+                preset,
+                crf,
+            },
+            qc,
+        }),
         Commands::Qc {
             video,
             shots,
+            stage,
+            expected_frames,
+            expected_fps,
             contact_sheet,
-        } => cmd_qc(&video, shots.as_deref(), contact_sheet),
+        } => cmd_qc(
+            &video,
+            shots.as_deref(),
+            stage.as_deref(),
+            expected_frames,
+            expected_fps,
+            contact_sheet,
+        ),
     }
 }
 
@@ -692,6 +843,7 @@ struct PhotoArgs {
     dist_h: Option<f32>,
     f_number: Option<f32>,
     scroll: f32,
+    page_time: f32,
     page_height_pt: f32,
     hdri_rot: Option<f32>,
     domain: Option<String>,
@@ -699,6 +851,8 @@ struct PhotoArgs {
     no_chrome: bool,
     align_top: bool,
     unclamped: bool,
+    companion_device: Option<String>,
+    companion_page: Option<PathBuf>,
 }
 
 #[expect(
@@ -729,7 +883,11 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
                 ..Default::default()
             },
             page_image: None,
+            page_fps: None,
+            page_loop: false,
+            page_start_sec: 0.0,
             hdri_path: None,
+            companion: None,
             shots: vec![ShotSpec {
                 name: "photo".to_owned(),
                 move_label: "Still".to_owned(),
@@ -749,6 +907,8 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
                 rack_window: None,
                 align_top: args.align_top,
                 clamp_to_screen: !args.unclamped && args.dist_h.is_none(),
+                pointer: None,
+                spotlight: None,
             }],
         },
         |recipe| {
@@ -806,11 +966,14 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
         }
     }
 
-    let render_chassis =
-        args.recipe.is_some() || args.unclamped || args.desk_tex.is_some() || args.dist_h.is_some();
+    let render_chassis = args.recipe.is_some()
+        || args.unclamped
+        || args.desk_tex.is_some()
+        || args.dist_h.is_some()
+        || args.companion_device.is_some();
 
     let tl = Timeline::build(list)?;
-    let mut engine = build_engine(
+    let (mut engine, page_media) = build_engine(
         &tl,
         &EngineAssets {
             page_path: &args.page,
@@ -821,6 +984,24 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
             finish: args.finish.into(),
         },
     )?;
+    if let Some(comp_slug) = &args.companion_device {
+        let comp_dev = comp_slug.parse::<DeviceId>()?.spec();
+        let comp_path = args.companion_page.as_deref().unwrap_or(&args.page);
+        let comp_img = load_still_or_frame(comp_path, args.page_time, 30.0)?;
+        engine.set_companion(&CompanionConfig {
+            device: comp_dev,
+            page_image: comp_img,
+            offset_m: None,
+            yaw_rad: (-16.0_f32).to_radians(),
+            tilt_rad: 8.0_f32.to_radians(),
+        });
+    }
+    if let Some(media) = &page_media
+        && args.page_time > 0.0
+    {
+        let frame_img = media.frame_at(args.page_time)?;
+        engine.update_page_image(&frame_img)?;
+    }
     let cam = tl.frame(0)?;
     let img = engine.render_image(&cam)?;
     if let Some(parent) = args.out.parent()
@@ -887,7 +1068,10 @@ fn resolve_asset_path(
     )))
 }
 
-fn build_engine(tl: &Timeline, assets: &EngineAssets<'_>) -> Result<LensEngine, CliError> {
+fn build_engine(
+    tl: &Timeline,
+    assets: &EngineAssets<'_>,
+) -> Result<(LensEngine, Option<DynamicMedia>), CliError> {
     let spec = tl.spec();
     let need_chrome = spec.include_chrome && tl.device().browser_chrome_pt.is_some();
     let domain = spec
@@ -898,53 +1082,67 @@ fn build_engine(tl: &Timeline, assets: &EngineAssets<'_>) -> Result<LensEngine, 
         ThemeMode::Dark => ChromeTheme::Dark,
         ThemeMode::Light => ChromeTheme::Light,
     };
+    let page_opts = MediaOptions {
+        fps: spec.page_fps,
+        looping: spec.page_loop,
+        start_sec: spec.page_start_sec,
+    };
+    let timeline_fps = spec.fps as f32;
 
-    // Decode page PNG, HDRI (pre-downsampled to <=1024px wide with exact LOD bias), desk texture,
+    // Decode page media (static image, video clip, or frame sequence), HDRI, desk texture,
     // browser chrome SVG, and headless wgpu context concurrently across CPU cores.
-    let (gpu, page_image, hdri, desk_image, chrome_image) = std::thread::scope(|s| {
-        let page_h = s.spawn(|| -> Result<RgbaImage, CliError> {
-            Ok(image::open(assets.page_path)?.to_rgba8())
-        });
-        let hdri_h = s.spawn(|| -> Result<HdriImage, CliError> {
-            Ok(match assets.hdri_path {
-                Some(p) => HdriImage::load_max_width(p, 1024)?,
-                None => HdriImage::synthetic_studio(256, 128),
-            })
-        });
-        let aux_h = s.spawn(
-            || -> Result<(Option<RgbaImage>, Option<RgbaImage>), CliError> {
-                let desk = match assets.desk_path {
-                    Some(p) => Some(image::open(p)?.to_rgba8()),
-                    None => None,
-                };
-                let chrome = if need_chrome {
-                    Some(render_browser_chrome(&BrowserChromeSpec {
-                        domain,
-                        theme: chrome_theme,
-                        ..Default::default()
-                    })?)
-                } else {
-                    None
-                };
-                Ok((desk, chrome))
-            },
-        );
+    let (gpu, (page_image, page_media), hdri, desk_image, chrome_image) =
+        std::thread::scope(|s| {
+            let page_h = s.spawn(|| -> Result<(RgbaImage, Option<DynamicMedia>), CliError> {
+                match classify_media_path(assets.page_path) {
+                    MediaKind::Static => Ok((image::open(assets.page_path)?.to_rgba8(), None)),
+                    MediaKind::Video | MediaKind::Sequence => {
+                        let media = DynamicMedia::open(assets.page_path, page_opts, timeline_fps)?;
+                        let first = media.frame_at(0.0)?;
+                        Ok((first, Some(media)))
+                    }
+                }
+            });
+            let hdri_h = s.spawn(|| -> Result<HdriImage, CliError> {
+                Ok(match assets.hdri_path {
+                    Some(p) => HdriImage::load_max_width(p, 1024)?,
+                    None => HdriImage::synthetic_studio(256, 128),
+                })
+            });
+            let aux_h = s.spawn(
+                || -> Result<(Option<RgbaImage>, Option<RgbaImage>), CliError> {
+                    let desk = match assets.desk_path {
+                        Some(p) => Some(image::open(p)?.to_rgba8()),
+                        None => None,
+                    };
+                    let chrome = if need_chrome {
+                        Some(render_browser_chrome(&BrowserChromeSpec {
+                            domain,
+                            theme: chrome_theme,
+                            ..Default::default()
+                        })?)
+                    } else {
+                        None
+                    };
+                    Ok((desk, chrome))
+                },
+            );
 
-        let gpu = GpuContext::new();
-        let page = page_h
-            .join()
-            .map_err(|panic| CliError::Usage(format!("page decode thread panicked: {panic:?}")))?;
-        let hdri = hdri_h
-            .join()
-            .map_err(|panic| CliError::Usage(format!("hdri decode thread panicked: {panic:?}")))?;
-        let (desk, chrome) = aux_h.join().map_err(|panic| {
-            CliError::Usage(format!("asset decode thread panicked: {panic:?}"))
-        })??;
+            let gpu = GpuContext::new();
+            let page = page_h.join().map_err(|panic| {
+                CliError::Usage(format!("page decode thread panicked: {panic:?}"))
+            })?;
+            let hdri = hdri_h.join().map_err(|panic| {
+                CliError::Usage(format!("hdri decode thread panicked: {panic:?}"))
+            })?;
+            let (desk, chrome) = aux_h.join().map_err(|panic| {
+                CliError::Usage(format!("asset decode thread panicked: {panic:?}"))
+            })??;
 
-        Ok::<_, CliError>((gpu?, page?, hdri?, desk, chrome))
-    })?;
+            Ok::<_, CliError>((gpu?, page?, hdri?, desk, chrome))
+        })?;
 
-    Ok(LensEngine::new_with_gpu(
+    let engine = LensEngine::new_with_gpu(
         gpu,
         LensConfig {
             device: tl.device(),
@@ -966,7 +1164,8 @@ fn build_engine(tl: &Timeline, assets: &EngineAssets<'_>) -> Result<LensEngine, 
             screen_brightness: spec.screen_brightness,
             grain_strength: 0.026,
         },
-    )?)
+    )?;
+    Ok((engine, page_media))
 }
 
 fn cmd_preview(
@@ -1002,7 +1201,7 @@ fn cmd_preview(
 
     let render_chassis =
         desk_override.is_some() || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
-    let mut engine = build_engine(
+    let (mut engine, page_media) = build_engine(
         &tl,
         &EngineAssets {
             page_path: &page_path,
@@ -1019,11 +1218,16 @@ fn cmd_preview(
 
     let mut preview_frames: Vec<RgbaImage> = Vec::with_capacity(tl.spans().len() * 2);
     let mut fill_failures = 0_usize;
+    let fps = tl.spec().fps as f32;
 
     for span in tl.spans() {
         let start_f = span.start_frame;
         let end_f = span.start_frame + span.frame_count - 1;
         for (label, fi) in [("start", start_f), ("end", end_f)] {
+            if let Some(media) = &page_media {
+                let frame_img = media.frame_at(fi as f32 / fps)?;
+                engine.update_page_image(&frame_img)?;
+            }
             let cam = tl.frame_at_size(fi, dims)?;
             let img = engine.render_image(&cam)?;
             let fill = check_screen_fill(&img, 0.02);
@@ -1075,12 +1279,121 @@ struct RenderArgs {
     page: Option<PathBuf>,
     hdri: Option<PathBuf>,
     desk_tex: Option<PathBuf>,
+    overlay: Option<PathBuf>,
+    companion_device: Option<String>,
+    companion_page: Option<PathBuf>,
     out: Option<PathBuf>,
     web_out: Option<PathBuf>,
     encoder: CliEncoder,
     preset: CliPreset,
     crf: u8,
     raw: bool,
+}
+
+fn load_still_or_frame(
+    path: &Path,
+    time_sec: f32,
+    default_fps: f32,
+) -> Result<RgbaImage, CliError> {
+    match classify_media_path(path) {
+        MediaKind::Static => Ok(image::open(path)?.to_rgba8()),
+        MediaKind::Video | MediaKind::Sequence => {
+            let media = DynamicMedia::open(path, MediaOptions::default(), default_fps)?;
+            Ok(media.frame_at(time_sec)?)
+        }
+    }
+}
+
+fn attach_companion_for_timeline(
+    engine: &mut LensEngine,
+    tl: &Timeline,
+    shots_path: &Path,
+    default_page: &Path,
+    cli_device: Option<&str>,
+    cli_page: Option<&Path>,
+) -> Result<(), CliError> {
+    let spec_comp = tl.spec().companion.as_ref();
+    let device = match (cli_device, spec_comp) {
+        (Some(slug), _) => slug.parse::<DeviceId>()?.spec(),
+        (None, Some(c)) => c.device.spec(),
+        (None, None) => return Ok(()),
+    };
+    let page_path = cli_page.map_or_else(
+        || {
+            spec_comp.and_then(|c| c.page_image.as_deref()).map_or_else(
+                || default_page.to_path_buf(),
+                |s| {
+                    let p = PathBuf::from(s);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        shots_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(p)
+                    }
+                },
+            )
+        },
+        Path::to_path_buf,
+    );
+    let page_image = load_still_or_frame(&page_path, 0.0, tl.spec().fps as f32)?;
+    engine.set_companion(&CompanionConfig {
+        device,
+        page_image,
+        offset_m: spec_comp.and_then(|c| c.offset_m),
+        yaw_rad: spec_comp.map_or(-16.0_f32, |c| c.yaw_deg).to_radians(),
+        tilt_rad: spec_comp.map_or(8.0_f32, |c| c.tilt_deg).to_radians(),
+    });
+    Ok(())
+}
+
+struct OverlayFrame<'a> {
+    rgba: &'a [u8],
+    dims: (u32, u32),
+}
+
+enum OverlayFeed {
+    Static { img: RgbaImage, uploaded: bool },
+    Dynamic { stream: MediaStream },
+}
+
+impl OverlayFeed {
+    fn open(path: &Path, fps: f32) -> Result<Self, CliError> {
+        match classify_media_path(path) {
+            MediaKind::Static => Ok(Self::Static {
+                img: image::open(path)?.to_rgba8(),
+                uploaded: false,
+            }),
+            MediaKind::Video | MediaKind::Sequence => {
+                let media = DynamicMedia::open(path, MediaOptions::default(), fps)?;
+                let stream = media.open_stream(fps)?;
+                Ok(Self::Dynamic { stream })
+            }
+        }
+    }
+
+    fn next_frame(&mut self, time_sec: f32) -> Result<Option<OverlayFrame<'_>>, MediaError> {
+        match self {
+            Self::Static { img, uploaded } => {
+                if *uploaded {
+                    Ok(None)
+                } else {
+                    *uploaded = true;
+                    Ok(Some(OverlayFrame {
+                        rgba: img.as_raw().as_slice(),
+                        dims: img.dimensions(),
+                    }))
+                }
+            }
+            Self::Dynamic { stream } => {
+                let dims = stream.dimensions();
+                Ok(stream
+                    .frame_for_time(time_sec)?
+                    .map(|rgba| OverlayFrame { rgba, dims }))
+            }
+        }
+    }
 }
 
 #[expect(
@@ -1116,12 +1429,20 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     });
 
     let dims = (tl.spec().width, tl.spec().height);
-    let render_chassis =
-        args.desk_tex.is_some() || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
+    let render_chassis = args.desk_tex.is_some()
+        || args.companion_device.is_some()
+        || tl.spec().companion.is_some()
+        || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
     let total = tl.total_frames();
 
+    let fps = tl.spec().fps as f32;
+    let mut overlay_feed = args
+        .overlay
+        .as_deref()
+        .map(|p| OverlayFeed::open(p, fps))
+        .transpose()?;
     if args.raw {
-        let mut engine = build_engine(
+        let (mut engine, page_media) = build_engine(
             &tl,
             &EngineAssets {
                 page_path: &page_path,
@@ -1132,10 +1453,36 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
                 finish: ChassisFinish::SpaceBlack,
             },
         )?;
+        if overlay_feed.is_some() {
+            engine.enable_overlay();
+        }
+        attach_companion_for_timeline(
+            &mut engine,
+            &tl,
+            &args.shots,
+            &page_path,
+            args.companion_device.as_deref(),
+            args.companion_page.as_deref(),
+        )?;
+        let mut page_stream = page_media
+            .as_ref()
+            .map(|m| m.open_stream(fps))
+            .transpose()?;
         let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
         let stdout = io::stdout();
         let mut writer = BufWriter::new(stdout.lock());
         for f in 0..total {
+            let t = f as f32 / fps;
+            if let Some(stream) = &mut page_stream
+                && let Some(rgba) = stream.frame_for_time(t)?
+            {
+                engine.update_page_rgba(rgba)?;
+            }
+            if let Some(ov) = &mut overlay_feed
+                && let Some(frame) = ov.next_frame(t)?
+            {
+                engine.update_overlay_rgba(frame.rgba, frame.dims)?;
+            }
             let cam = tl.frame(f)?;
             let rgba = engine.render_rgba(&cam)?;
             write_rgb24(&rgba, &mut rgb_scratch, &mut writer)?;
@@ -1162,7 +1509,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     let yuv_fmt = encode.yuv_format();
     let mut ff = spawn_ffmpeg(&mp4_path, dims, tl.spec().fps, encode, can_pack_yuv, None)?;
 
-    let mut engine = match build_engine(
+    let (mut engine, page_media) = match build_engine(
         &tl,
         &EngineAssets {
             page_path: &page_path,
@@ -1181,12 +1528,51 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         }
     };
 
+    if overlay_feed.is_some() {
+        engine.enable_overlay();
+    }
+    attach_companion_for_timeline(
+        &mut engine,
+        &tl,
+        &args.shots,
+        &page_path,
+        args.companion_device.as_deref(),
+        args.companion_page.as_deref(),
+    )?;
+
+    let mut page_stream = page_media
+        .as_ref()
+        .map(|m| m.open_stream(fps))
+        .transpose()?;
+
     if engine.can_pack_yuv() && can_pack_yuv {
         let cameras: Vec<_> = (0..total)
             .map(|f| tl.frame(f))
             .collect::<Result<Vec<_>, _>>()?;
         pipe_yuv(&mut ff, dims, total, t0, |on_frame| {
-            engine.render_stream_yuv(cameras, yuv_fmt, on_frame)
+            engine.render_stream_yuv_with(
+                cameras,
+                yuv_fmt,
+                |updater, cam| {
+                    let t = cam.frame_index as f32 / fps;
+                    if let Some(stream) = &mut page_stream
+                        && let Some(rgba) = stream
+                            .frame_for_time(t)
+                            .map_err(|e| LensError::TextureUpdate(e.to_string()))?
+                    {
+                        updater.update_rgba(rgba)?;
+                    }
+                    if let Some(ov) = &mut overlay_feed
+                        && let Some(frame) = ov
+                            .next_frame(t)
+                            .map_err(|e| LensError::TextureUpdate(e.to_string()))?
+                    {
+                        updater.update_overlay_rgba(frame.rgba, frame.dims)?;
+                    }
+                    Ok(cam.clone())
+                },
+                on_frame,
+            )
         })?;
     } else {
         let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
@@ -1196,6 +1582,17 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
             .ok_or_else(|| CliError::Usage("ffmpeg stdin pipe unavailable".to_owned()))?;
         let mut writer = BufWriter::new(stdin);
         for f in 0..total {
+            let t = f as f32 / fps;
+            if let Some(stream) = &mut page_stream
+                && let Some(rgba) = stream.frame_for_time(t)?
+            {
+                engine.update_page_rgba(rgba)?;
+            }
+            if let Some(ov) = &mut overlay_feed
+                && let Some(frame) = ov.next_frame(t)?
+            {
+                engine.update_overlay_rgba(frame.rgba, frame.dims)?;
+            }
             let cam = tl.frame(f)?;
             let rgba = engine.render_rgba(&cam)?;
             write_rgb24(&rgba, &mut rgb_scratch, &mut writer)?;
@@ -1217,42 +1614,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
     }
 
     if let Some(web_path) = args.web_out {
-        if let Some(parent) = web_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let web_status = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i",
-                &mp4_path.to_string_lossy(),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "slow",
-                "-crf",
-                "22",
-                "-pix_fmt",
-                "yuv420p",
-                "-color_range",
-                "tv",
-                "-colorspace",
-                "bt709",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(&web_path)
-            .status()?;
-        if !web_status.success() {
-            return Err(CliError::Usage(format!(
-                "ffmpeg web encode exited with {web_status}"
-            )));
-        }
+        transcode_web_mp4(&mp4_path, &web_path)?;
         println!("wrote web copy -> {}", web_path.display());
     }
 
@@ -1429,13 +1791,20 @@ where
         tx_full
             .send(buf)
             .map_err(|e| LensError::Readback(format!("writer send failed: {e}")))?;
-        if (f + 1) % 60 == 0 || f + 1 == total {
-            eprintln!(
-                "rendered {}/{total} frames ({:.2}s, {:.1} fps)",
-                f + 1,
-                t0.elapsed().as_secs_f32(),
-                (f + 1) as f32 / t0.elapsed().as_secs_f32().max(0.01)
-            );
+        if (f + 1).is_multiple_of(60) || (total > 0 && f + 1 == total) {
+            let elapsed = t0.elapsed().as_secs_f32();
+            let fps_now = (f + 1) as f32 / elapsed.max(0.01);
+            if total > 0 {
+                eprintln!(
+                    "rendered {}/{total} frames ({elapsed:.2}s, {fps_now:.1} fps)",
+                    f + 1
+                );
+            } else {
+                eprintln!(
+                    "rendered {} frames ({elapsed:.2}s, {fps_now:.1} fps)",
+                    f + 1
+                );
+            }
         }
         Ok(())
     })?;
@@ -1452,6 +1821,8 @@ struct StageArgs {
     frames_dir: Option<PathBuf>,
     out: Option<PathBuf>,
     audio: Option<PathBuf>,
+    motion: Option<PathBuf>,
+    overlay: Option<PathBuf>,
     scale: f32,
     svg_scale: f32,
     finish: Finish,
@@ -1466,6 +1837,7 @@ fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
     }
     let t0 = Instant::now();
     let mut stage = Stage::load(&args.stage)?;
+    append_cli_overlay(&mut stage, args.overlay.as_deref())?;
     stage.scale(args.scale);
     stage.validate()?;
     let dims = (stage.width, stage.height);
@@ -1507,34 +1879,49 @@ fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
         t0.elapsed().as_secs_f32()
     );
 
+    let preloaded_motion = if args.at.is_empty() {
+        None
+    } else {
+        load_motion_track(args.motion.as_deref(), &stage)?
+    };
+
     if !args.at.is_empty() {
         let dir = args
             .frames_dir
             .clone()
             .unwrap_or_else(|| base.join("review"));
-        fs::create_dir_all(&dir)?;
-        for &t in &args.at {
-            let index = (t * stage.fps as f32).round() as u32;
-            let img = engine.render_image(&stage.frame(index, &assets))?;
-            let path = dir.join(format!("t{t}.png"));
-            img.save(&path)?;
-            println!("{}", path.display());
-        }
+        render_stage_review_frames(
+            &stage,
+            &assets,
+            &mut engine,
+            &args.at,
+            &dir,
+            preloaded_motion.as_ref(),
+        )?;
     }
 
     if let Some((path, mut ff)) = mp4 {
-        let total = stage.total_frames();
-        let frames = (0..total).map(|i| stage.frame(i, &assets));
-        let format = args.encode.yuv_format();
-        pipe_yuv(&mut ff, dims, total, t0, |on_frame| {
-            engine.render_stream_yuv(frames, format, on_frame)
-        })?;
+        render_stage_mp4(
+            &stage,
+            &assets,
+            &mut engine,
+            &mut ff,
+            args.encode,
+            preloaded_motion.as_ref(),
+            if preloaded_motion.is_none() {
+                args.motion.as_deref()
+            } else {
+                None
+            },
+            t0,
+        )?;
         let status = ff.wait()?;
         if !status.success() {
             return Err(CliError::Usage(format!("ffmpeg exited with {status}")));
         }
         println!(
-            "rendered {total} frames in {:.2}s -> {}",
+            "rendered {} frames in {:.2}s -> {}",
+            stage.total_frames(),
             t0.elapsed().as_secs_f32(),
             path.display()
         );
@@ -1542,12 +1929,537 @@ fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+fn append_cli_overlay(stage: &mut Stage, overlay: Option<&Path>) -> Result<(), CliError> {
+    let Some(ov_path) = overlay else {
+        return Ok(());
+    };
+    let resolved = if ov_path.is_absolute() {
+        ov_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(ov_path)
+    };
+    stage.overlay.push(Overlay::Layer {
+        src: resolved,
+        rect: None,
+        from: 0.0,
+        until: None,
+        fps: None,
+        looping: false,
+        start_sec: 0.0,
+        opacity: Track::Const(1.0),
+    });
+    Ok(())
+}
+
+fn render_stage_review_frames(
+    stage: &Stage,
+    assets: &Assets,
+    engine: &mut StageEngine,
+    times: &[f32],
+    dir: &Path,
+    motion: Option<&MotionTrack>,
+) -> Result<(), CliError> {
+    fs::create_dir_all(dir)?;
+    for &t in times {
+        if assets.has_dynamic_media() {
+            for (img_idx, img) in assets.sample_dynamic_at(t)? {
+                engine.update_image(img_idx, &img)?;
+            }
+        }
+        let index = (t * stage.fps as f32).round() as u32;
+        let ov = motion.and_then(|m| m.for_frame(index));
+        let img = engine.render_image(&stage.frame_with_override(index, assets, ov))?;
+        let path = dir.join(format!("t{t}.png"));
+        img.save(&path)?;
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
+fn load_motion_track(path: Option<&Path>, stage: &Stage) -> Result<Option<MotionTrack>, CliError> {
+    let Some(p) = path else {
+        return Ok(None);
+    };
+    let track = if p.as_os_str() == "-" {
+        MotionTrack::from_reader(io::stdin().lock())?
+    } else {
+        MotionTrack::load(p)?
+    };
+    track.validate_for_stage(stage)?;
+    Ok(Some(track))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestrates stage MP4 streaming with optional dynamic media and per-frame motion overrides"
+)]
+fn render_stage_mp4(
+    stage: &Stage,
+    assets: &Assets,
+    engine: &mut StageEngine,
+    ff: &mut std::process::Child,
+    encode: Encode,
+    preloaded_motion: Option<&MotionTrack>,
+    motion_path: Option<&Path>,
+    t0: Instant,
+) -> Result<(), CliError> {
+    enum LiveMotion<'a> {
+        None,
+        Preloaded(&'a MotionTrack),
+        Stdin(MotionStream<io::StdinLock<'a>>),
+        File(MotionStream<BufReader<File>>),
+    }
+
+    let dims = (stage.width, stage.height);
+    let total = stage.total_frames();
+    let format = encode.yuv_format();
+    let fps = stage.fps as f32;
+
+    let mut dynamic = if assets.has_dynamic_media() {
+        Some(assets.open_dynamic_streams(fps)?)
+    } else {
+        None
+    };
+
+    let stdin = io::stdin();
+    let mut motion = match (preloaded_motion, motion_path) {
+        (Some(track), _) => LiveMotion::Preloaded(track),
+        (None, Some(p)) if p.as_os_str() == "-" => {
+            LiveMotion::Stdin(MotionStream::new(stdin.lock())?)
+        }
+        (None, Some(p)) => LiveMotion::File(MotionStream::new(BufReader::new(File::open(p)?))?),
+        (None, None) => LiveMotion::None,
+    };
+
+    pipe_yuv(ff, dims, total, t0, |on_frame| {
+        engine.render_stream_yuv_with(
+            0..total,
+            format,
+            |updater, &i| {
+                if let Some(dyn_media) = &mut dynamic {
+                    let t = i as f32 / fps;
+                    dyn_media
+                        .for_each_update(t, |idx, rgba| {
+                            updater
+                                .update_rgba(idx, rgba)
+                                .map_err(|e| MediaError::ToolFailed {
+                                    tool: "gpu",
+                                    message: e.to_string(),
+                                })
+                        })
+                        .map_err(|e| LensError::TextureUpdate(e.to_string()))?;
+                }
+                let owned_ov = match &mut motion {
+                    LiveMotion::None | LiveMotion::Preloaded(_) => None,
+                    LiveMotion::Stdin(stream) => stream
+                        .take_frame(i)
+                        .map_err(|e| LensError::TextureUpdate(e.to_string()))?,
+                    LiveMotion::File(stream) => stream
+                        .take_frame(i)
+                        .map_err(|e| LensError::TextureUpdate(e.to_string()))?,
+                };
+                if let Some(ov) = &owned_ov {
+                    validate_override_surfaces(ov, stage)
+                        .map_err(|e| LensError::TextureUpdate(e.to_string()))?;
+                }
+                let ov_ref = match (&motion, &owned_ov) {
+                    (LiveMotion::Preloaded(track), _) => track.for_frame(i),
+                    (_, Some(ov)) => Some(ov),
+                    _ => None,
+                };
+                Ok(stage.frame_with_override(i, assets, ov_ref))
+            },
+            on_frame,
+        )
+    })
+}
+
+fn transcode_web_mp4(mp4_path: &Path, web_path: &Path) -> Result<(), CliError> {
+    if let Some(parent) = web_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let web_status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &mp4_path.to_string_lossy(),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "slow",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(web_path)
+        .status()?;
+    if !web_status.success() {
+        return Err(CliError::Usage(format!(
+            "ffmpeg web encode exited with {web_status}"
+        )));
+    }
+    Ok(())
+}
+
+struct PipeArgs {
+    input: Option<PathBuf>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: u32,
+    overlay: Option<PathBuf>,
+    audio: Option<PathBuf>,
+    out: PathBuf,
+    web_out: Option<PathBuf>,
+    finish: Finish,
+    chromatic_aberration: bool,
+    encode: Encode,
+    qc: bool,
+}
+
+enum PipeFrameIter<'a> {
+    Stdin {
+        reader: BufReader<io::StdinLock<'a>>,
+        frame_bytes: usize,
+    },
+    Sequence {
+        paths: Vec<PathBuf>,
+        next: usize,
+        dims: (u32, u32),
+    },
+    Video {
+        stream: MediaStream,
+        fps: f32,
+        next: u32,
+        dims: (u32, u32),
+    },
+}
+
+impl PipeFrameIter<'_> {
+    fn next_rgba(&mut self) -> Result<Option<Vec<u8>>, CliError> {
+        match self {
+            Self::Stdin {
+                reader,
+                frame_bytes,
+            } => {
+                let mut buf = vec![0_u8; *frame_bytes];
+                let mut got = 0_usize;
+                while got < *frame_bytes {
+                    let n = reader.read(&mut buf[got..])?;
+                    if n == 0 {
+                        if got == 0 {
+                            return Ok(None);
+                        }
+                        return Err(CliError::Usage(format!(
+                            "truncated RGBA frame on stdin: expected {frame_bytes} bytes, got {got}"
+                        )));
+                    }
+                    got += n;
+                }
+                Ok(Some(buf))
+            }
+            Self::Sequence { paths, next, dims } => {
+                let Some(path) = paths.get(*next) else {
+                    return Ok(None);
+                };
+                *next += 1;
+                let img = image::open(path)?.to_rgba8();
+                let img = if img.dimensions() == *dims {
+                    img
+                } else {
+                    image::imageops::resize(
+                        &img,
+                        dims.0,
+                        dims.1,
+                        image::imageops::FilterType::Triangle,
+                    )
+                };
+                Ok(Some(img.into_raw()))
+            }
+            Self::Video {
+                stream,
+                fps,
+                next,
+                dims,
+            } => {
+                let t = *next as f32 / *fps;
+                *next += 1;
+                let src_dims = stream.dimensions();
+                let Some(bytes) = stream.frame_for_time(t)? else {
+                    return Ok(None);
+                };
+                if src_dims == *dims {
+                    Ok(Some(bytes.to_vec()))
+                } else {
+                    let img = RgbaImage::from_raw(src_dims.0, src_dims.1, bytes.to_vec())
+                        .ok_or_else(|| CliError::Usage("video frame buffer mismatch".to_owned()))?;
+                    let resized = image::imageops::resize(
+                        &img,
+                        dims.0,
+                        dims.1,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    Ok(Some(resized.into_raw()))
+                }
+            }
+        }
+    }
+}
+
+struct OpenedPipe<'a> {
+    frames: PipeFrameIter<'a>,
+    dims: (u32, u32),
+    total: Option<u32>,
+}
+
+fn open_pipe_input<'a>(args: &PipeArgs, stdin: &'a io::Stdin) -> Result<OpenedPipe<'a>, CliError> {
+    let fps = args.fps.clamp(1, 240);
+    let Some(input) = args.input.as_deref().filter(|p| p.as_os_str() != "-") else {
+        let (Some(w), Some(h)) = (args.width, args.height) else {
+            return Err(CliError::Usage(
+                "reading raw RGBA8 from stdin requires --width and --height".to_owned(),
+            ));
+        };
+        let frame_bytes = (w as usize) * (h as usize) * 4;
+        return Ok(OpenedPipe {
+            frames: PipeFrameIter::Stdin {
+                reader: BufReader::with_capacity(frame_bytes.min(8 * 1024 * 1024), stdin.lock()),
+                frame_bytes,
+            },
+            dims: (w, h),
+            total: None,
+        });
+    };
+    match classify_media_path(input) {
+        MediaKind::Sequence => {
+            let paths = list_sequence_frames(input)?;
+            let first_dims = image::image_dimensions(&paths[0])?;
+            let dims = (
+                args.width.unwrap_or(first_dims.0),
+                args.height.unwrap_or(first_dims.1),
+            );
+            let total = Some(paths.len() as u32);
+            Ok(OpenedPipe {
+                frames: PipeFrameIter::Sequence {
+                    paths,
+                    next: 0,
+                    dims,
+                },
+                dims,
+                total,
+            })
+        }
+        MediaKind::Video => {
+            let media = DynamicMedia::open(input, MediaOptions::default(), fps as f32)?;
+            let src_dims = media.dimensions();
+            let dims = (
+                args.width.unwrap_or(src_dims.0),
+                args.height.unwrap_or(src_dims.1),
+            );
+            let stream = media.open_stream(fps as f32)?;
+            Ok(OpenedPipe {
+                frames: PipeFrameIter::Video {
+                    stream,
+                    fps: fps as f32,
+                    next: 0,
+                    dims,
+                },
+                dims,
+                total: None,
+            })
+        }
+        MediaKind::Static => {
+            let first_dims = image::image_dimensions(input)?;
+            let dims = (
+                args.width.unwrap_or(first_dims.0),
+                args.height.unwrap_or(first_dims.1),
+            );
+            Ok(OpenedPipe {
+                frames: PipeFrameIter::Sequence {
+                    paths: vec![input.to_path_buf()],
+                    next: 0,
+                    dims,
+                },
+                dims,
+                total: Some(1),
+            })
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates pipe input decoding, GPU finish/YUV packing, ffmpeg muxing, and optional QC"
+)]
+fn cmd_pipe(args: &PipeArgs) -> Result<(), CliError> {
+    if !(1..=240).contains(&args.fps) {
+        return Err(CliError::Usage(format!(
+            "invalid fps {} (must be between 1 and 240)",
+            args.fps
+        )));
+    }
+    let t0 = Instant::now();
+    let stdin = io::stdin();
+    let OpenedPipe {
+        frames: mut input_iter,
+        dims,
+        total: planned_total,
+    } = open_pipe_input(args, &stdin)?;
+    let fps = args.fps as f32;
+    let mut overlay_feed = args
+        .overlay
+        .as_deref()
+        .map(|p| OverlayFeed::open(p, fps))
+        .transpose()?;
+
+    let can_pack_yuv =
+        dims.0 >= 32 && dims.1 >= 32 && dims.0.is_multiple_of(8) && dims.1.is_multiple_of(2);
+    let yuv_fmt = args.encode.yuv_format();
+    let mut ff = spawn_ffmpeg(
+        &args.out,
+        dims,
+        args.fps,
+        args.encode,
+        can_pack_yuv,
+        args.audio.as_deref(),
+    )?;
+
+    let mut engine = match PipeEngine::new(
+        GpuContext::new()?,
+        PipeConfig {
+            width: dims.0,
+            height: dims.1,
+            finish: args.finish,
+            chromatic_aberration: args.chromatic_aberration,
+        },
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            drop(ff.kill());
+            drop(ff.wait());
+            return Err(err.into());
+        }
+    };
+    if overlay_feed.is_some() {
+        engine.enable_overlay();
+    }
+
+    let mut frame_count = 0_u32;
+    if engine.can_pack_yuv() && can_pack_yuv {
+        let mut read_err: Option<CliError> = None;
+        let stream_items = std::iter::from_fn(|| match input_iter.next_rgba() {
+            Ok(Some(rgba)) => {
+                let idx = frame_count;
+                frame_count += 1;
+                Some((idx, rgba))
+            }
+            Ok(None) => None,
+            Err(err) => {
+                read_err = Some(err);
+                None
+            }
+        });
+        pipe_yuv(&mut ff, dims, planned_total.unwrap_or(0), t0, |on_frame| {
+            engine.render_stream_yuv_with(
+                stream_items,
+                yuv_fmt,
+                |updater, (idx, rgba)| {
+                    updater.upload_rgba(rgba)?;
+                    if let Some(ov) = &mut overlay_feed
+                        && let Some(frame) = ov
+                            .next_frame(*idx as f32 / fps)
+                            .map_err(|e| LensError::TextureUpdate(e.to_string()))?
+                    {
+                        updater.update_overlay_rgba(frame.rgba, frame.dims)?;
+                    }
+                    Ok(*idx)
+                },
+                on_frame,
+            )
+        })?;
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+    } else {
+        let mut rgb_scratch = Vec::with_capacity((dims.0 * dims.1 * 3) as usize);
+        let ff_stdin = ff
+            .stdin
+            .take()
+            .ok_or_else(|| CliError::Usage("ffmpeg stdin pipe unavailable".to_owned()))?;
+        let mut writer = BufWriter::new(ff_stdin);
+        while let Some(rgba) = input_iter.next_rgba()? {
+            let idx = frame_count;
+            frame_count += 1;
+            if let Some(ov) = &mut overlay_feed
+                && let Some(frame) = ov.next_frame(idx as f32 / fps)?
+            {
+                engine.update_overlay_rgba(frame.rgba, frame.dims)?;
+            }
+            let finished = engine.render_rgba(idx, &rgba)?;
+            write_rgb24(&finished, &mut rgb_scratch, &mut writer)?;
+        }
+        writer.flush()?;
+    }
+
+    if frame_count == 0 {
+        drop(ff.kill());
+        drop(ff.wait());
+        return Err(CliError::Usage(
+            "no RGBA frames received by pipe".to_owned(),
+        ));
+    }
+    let status = ff.wait()?;
+    if !status.success() {
+        return Err(CliError::Usage(format!("ffmpeg exited with {status}")));
+    }
+    if let Some(web_path) = &args.web_out {
+        transcode_web_mp4(&args.out, web_path)?;
+        println!("wrote web copy -> {}", web_path.display());
+    }
+    println!(
+        "piped {frame_count} frames ({}x{} @ {} fps) in {:.2}s -> {}",
+        dims.0,
+        dims.1,
+        args.fps,
+        t0.elapsed().as_secs_f32(),
+        args.out.display()
+    );
+    if args.qc {
+        cmd_qc(
+            &args.out,
+            None,
+            None,
+            Some(frame_count),
+            Some(args.fps),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 fn cmd_qc(
     video: &Path,
     shots: Option<&Path>,
+    stage: Option<&Path>,
+    expected_frames: Option<u32>,
+    expected_fps: Option<u32>,
     contact_sheet: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let mut cfg = VideoQcConfig {
+        expected_frames,
+        expected_fps,
         contact_sheet_out: contact_sheet,
         ..Default::default()
     };
@@ -1556,6 +2468,10 @@ fn cmd_qc(
         cfg.expected_frames = Some(tl.total_frames());
         cfg.expected_fps = Some(tl.spec().fps);
         cfg.planned_cuts = tl.cut_frames().to_vec();
+    } else if let Some(st_path) = stage {
+        let st = Stage::load(st_path)?;
+        cfg.expected_frames = Some(st.total_frames());
+        cfg.expected_fps = Some(st.fps);
     }
     let report = verify_video(video, &cfg)?;
     println!("{}", serde_json::to_string_pretty(&report)?);

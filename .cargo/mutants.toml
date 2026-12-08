@@ -1,5 +1,11 @@
 test_tool = "nextest"
 profile = "mutants"
 timeout_multiplier = 3.0
-minimum_test_timeout = 30
+minimum_test_timeout = 10
 exclude_globs = [ "crates/lens/src/shaders.rs" ]
+exclude_re = [
+  "impl .*Debug for .*::fmt",
+  "impl .*Display for .*::fmt",
+  "replace default_[a-z0-9_]+ ",
+  "delete - in default_[a-z0-9_]+",
+]

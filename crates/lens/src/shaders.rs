@@ -1,3 +1,30 @@
+pub(crate) const PIPE_BLIT_WGSL: &str = "
+struct PipeVs { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> PipeVs {
+  let xy = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+  return PipeVs(vec4<f32>(xy.x * 2.0 - 1.0, 1.0 - xy.y * 2.0, 0.0, 1.0), xy);
+}
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+@fragment fn fs_main(in: PipeVs) -> @location(0) vec4<f32> {
+  return vec4<f32>(textureSample(src_tex, src_samp, in.uv).rgb, 0.0);
+}
+";
+
+pub(crate) const OVERLAY_PREMULT_WGSL: &str = "
+struct OverlayVs { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> OverlayVs {
+  let xy = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+  return OverlayVs(vec4<f32>(xy.x * 2.0 - 1.0, 1.0 - xy.y * 2.0, 0.0, 1.0), xy);
+}
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+@fragment fn fs_main(in: OverlayVs) -> @location(0) vec4<f32> {
+  let s = textureSample(src_tex, src_samp, in.uv);
+  return vec4<f32>(s.rgb * s.a, s.a);
+}
+";
+
 pub(crate) const MIPMAP_WGSL: &str = "
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -62,6 +89,19 @@ struct SceneUniforms {
   chassis_dims: vec4<f32>,   // x = base_w_m, y = base_d_m, z = base_thick_m, w = lid_thick_m
   chassis_extra: vec4<f32>,  // x = base_corner_m, y = kb_w_m, z = kb_d_m, w = kb_hinge_off_m
   trackpad_dims: vec4<f32>,  // x = tp_w_m, y = tp_d_m, z = tp_front_off_m, w = desk_enabled (1.0 or 0.0)
+  cutout_params: vec4<f32>,  // x = kind (0=none,1=notch,2=island,3=capsule,4=hole), y = w/d_m, z = h/inset_m, w = cx_m or r_bot
+  cutout_extra: vec4<f32>,   // x = cy_m or cam_d, y = shell_kind (0=laptop,1=display,2=phone,3=tablet,4=foldable), z = body_thick_m, w = unused
+  fx_cursor: vec4<f32>,      // x = u, y = v, z = opacity, w = scale
+  fx_ripple: vec4<f32>,      // x = u, y = v, z = progress (0..1), w = radius_uv
+  fx_spotlight: vec4<f32>,   // x = u0, y = v0, z = u1, w = v1
+  fx_spot_params: vec4<f32>, // x = dim (0..1), y = corner_radius_uv, z = 0, w = 0
+  comp_pos: vec4<f32>,       // xyz = world center offset (m), w = enabled (1.0 or 0.0)
+  comp_rot: vec4<f32>,       // x = cos(yaw), y = sin(yaw), z = cos(tilt), w = sin(tilt)
+  comp_screen: vec4<f32>,    // x = scr_w_m, y = scr_h_m, z = case_w_m, w = case_h_m
+  comp_bezel: vec4<f32>,     // x = bezel_top_m, y = bezel_bot_m, z = edge_m, w = body_thick_m
+  comp_corners: vec4<f32>,   // x = scr_r_top, y = scr_r_bot, z = case_r_top, w = case_r_bot
+  comp_cutout: vec4<f32>,    // x = kind, y = w/d_m, z = h/inset_m, w = cx_m or r_bot
+  comp_cutout2: vec4<f32>,   // x = cy_m or cam_d, y = shell_kind, z = 0, w = 0
 };
 
 @group(0) @binding(0) var<uniform> u: SceneUniforms;
@@ -72,6 +112,7 @@ struct SceneUniforms {
 @group(0) @binding(5) var aniso_samp: sampler;
 @group(0) @binding(6) var hdri_samp: sampler;
 @group(0) @binding(7) var desk_samp: sampler;
+@group(0) @binding(8) var comp_page_tex: texture_2d<f32>;
 
 const PI: f32 = 3.14159265359;
 const INV_TWO_PI: f32 = 0.15915494309;
@@ -140,11 +181,23 @@ fn compute_chassis_geo() -> ChassisGeo {
   let hinge_z = -ly_hinge * st;
   let base_d = u.chassis_dims.y;
   let base_t = u.chassis_dims.z;
-  let lid_t = u.chassis_dims.w;
+  let lid_t = max(u.chassis_dims.w, u.cutout_extra.z);
+  let shell_kind = u.cutout_extra.y;
   let y_top = hinge_y - 0.0005;
-  let y_desk = y_top - base_t - 0.0018;
-  let z_back = hinge_z - lid_t * 0.85;
-  let z_front = z_back + base_d;
+  var y_desk = y_top - base_t - 0.0018;
+  var z_back = hinge_z - lid_t * 0.85;
+  var z_front = z_back + base_d;
+  if (shell_kind > 0.5 && shell_kind < 1.5) {
+    // Studio Display: 88mm aluminum L-stand below bottom bezel
+    y_desk = hinge_y - 0.088;
+    z_back = hinge_z - 0.145;
+    z_front = hinge_z + 0.045;
+  } else if (shell_kind >= 1.5) {
+    // Phone, Tablet, Foldable: resting right above desk plane
+    y_desk = hinge_y - 0.002;
+    z_back = hinge_z - lid_t - 0.015;
+    z_front = hinge_z + 0.015;
+  }
   return ChassisGeo(
     hinge_y,
     hinge_z,
@@ -155,6 +208,91 @@ fn compute_chassis_geo() -> ChassisGeo {
     (z_back + z_front) * 0.5,
     y_top - base_t * 0.5,
   );
+}
+
+fn eval_cutout_mask(
+  lx: f32,
+  ly: f32,
+  sw: f32,
+  sh: f32,
+  lw: f32,
+  lh: f32,
+  bezel_top: f32,
+  bezel_bot: f32,
+  c1: vec4<f32>,
+  c2: vec4<f32>,
+) -> f32 {
+  let kind = c1.x;
+  if (kind < 0.5) {
+    return 1.0;
+  }
+  // Case top-left coordinates in metres (matches DeviceSpec millimeter origin)
+  let lid_offset_y = (bezel_top - bezel_bot) * 0.5;
+  let case_x = lx + lw * 0.5;
+  let case_y = (lh * 0.5 + lid_offset_y) - ly;
+  var d: f32 = 1.0;
+  if (kind < 1.5) {
+    // MacBook Notch centered at top of active screen
+    let nw = c1.y;
+    let nh = c1.z;
+    let nr = c1.w;
+    let top_y = sh * 0.5;
+    let p = vec2<f32>(lx, ly - (top_y - nh * 0.5));
+    d = sd_round_rect(p, vec2<f32>(nw * 0.5, nh * 0.5 + 0.002), vec4<f32>(0.0, nr, 0.0, nr));
+  } else if (kind < 2.5) {
+    // Dynamic Island pill
+    let p = vec2<f32>(case_x - c1.w, case_y - c2.x);
+    d = sd_round_rect_sym(p, vec2<f32>(c1.y * 0.5, c1.z * 0.5), c1.z * 0.5);
+  } else if (kind < 3.5) {
+    // MacBook Pro 16 Capsule
+    let top_y = sh * 0.5 - c1.w - c1.z * 0.5;
+    d = sd_round_rect_sym(vec2<f32>(lx, ly - top_y), vec2<f32>(c1.y * 0.5, c1.z * 0.5), c1.z * 0.5);
+  } else {
+    // CameraHole (circle)
+    d = length(vec2<f32>(case_x - c1.w, case_y - c2.x)) - c1.y * 0.5;
+  }
+  return smoothstep(-0.00018, 0.00018, d);
+}
+
+fn apply_screen_fx(srgb_in: vec3<f32>, su: f32, sv: f32, screen_aspect: f32) -> vec3<f32> {
+  var srgb = srgb_in;
+  if (u.fx_spot_params.x > 0.001) {
+    let center = (u.fx_spotlight.xy + u.fx_spotlight.zw) * 0.5;
+    let half_sz = max((u.fx_spotlight.zw - u.fx_spotlight.xy) * 0.5, vec2<f32>(0.001));
+    let p = vec2<f32>((su - center.x) * screen_aspect, sv - center.y);
+    let b = vec2<f32>(half_sz.x * screen_aspect, half_sz.y);
+    let r = min(u.fx_spot_params.y, min(b.x, b.y));
+    let d = sd_round_rect_sym(p, b, r);
+    let outside = smoothstep(-0.006, 0.006, d);
+    srgb = srgb * (1.0 - outside * u.fx_spot_params.x);
+  }
+  if (u.fx_ripple.z > 0.001) {
+    let prog = u.fx_ripple.z;
+    let dp = vec2<f32>((su - u.fx_ripple.x) * screen_aspect, sv - u.fx_ripple.y);
+    let k = 1.0 - pow(1.0 - clamp(prog, 0.0, 1.0), 3.0);
+    let rad = u.fx_ripple.w * (0.18 + 0.82 * k);
+    let ring = 1.0 - smoothstep(0.0015, 0.0045, abs(length(dp) - rad));
+    let alpha = pow(1.0 - prog, 1.4) * ring;
+    srgb = mix(srgb, vec3<f32>(1.0, 0.353, 0.212), clamp(alpha, 0.0, 1.0));
+  }
+  if (u.fx_cursor.z > 0.001) {
+    let sc = max(u.fx_cursor.w, 0.2) * 0.032;
+    let p = vec2<f32>((su - u.fx_cursor.x) * screen_aspect, sv - u.fx_cursor.y) / sc;
+    // Crisp triangular arrow pointer with white outline in normalized cursor space
+    if (p.x >= -0.15 && p.x <= 0.95 && p.y >= -0.15 && p.y <= 1.25) {
+      let d_left = -p.x;
+      let d_diag = (p.x - p.y * 0.72) * 0.81;
+      let d_bot = p.y - (0.76 + p.x * 0.28);
+      let d_head = max(max(d_left, d_diag), d_bot);
+      let d_tail = sd_round_rect_sym(vec2<f32>(p.x - p.y * 0.36, p.y - 0.88), vec2<f32>(0.085, 0.22), 0.04);
+      let d_arr = min(d_head, d_tail);
+      let fill_a = 1.0 - smoothstep(-0.04, 0.04, d_arr);
+      let stroke_a = 1.0 - smoothstep(0.04, 0.13, d_arr);
+      let ptr_col = mix(vec3<f32>(1.0), vec3<f32>(0.07, 0.07, 0.08), fill_a);
+      srgb = mix(srgb, ptr_col, stroke_a * u.fx_cursor.z);
+    }
+  }
+  return srgb;
 }
 
 fn eval_keyboard_key(kx: f32, kz: f32, kb_w: f32, kb_d: f32) -> vec4<f32> {
@@ -271,10 +409,57 @@ fn map_chassis(p: vec3<f32>, g: ChassisGeo) -> vec2<f32> {
     vec2<f32>(u.screen_dims.z * 0.5, u.screen_dims.w * 0.5),
     vec4<f32>(u.corners.z, u.corners.w, u.corners.z, u.corners.w),
   );
-  let lid_t = max(u.chassis_dims.w, 0.0044);
-  let d_lid = sd_extruded(lid_d2, lid_t * 0.5, lz + lid_t * 0.5 + 0.00015, 0.00055);
+  let lid_t = max(max(u.chassis_dims.w, u.cutout_extra.z), 0.0044);
+  let bevel = select(0.00055, 0.00095, u.cutout_extra.y >= 1.5);
+  let d_lid = sd_extruded(lid_d2, lid_t * 0.5, lz + lid_t * 0.5 + 0.00015, bevel);
 
   var res = vec2<f32>(d_lid, 1.0);
+
+  let shell_kind = u.cutout_extra.y;
+  if (shell_kind > 0.5 && shell_kind < 1.5) {
+    // Studio Display machined aluminum L-stand: vertical neck + flat foot resting on y_desk
+    let neck_z = -lid_t - 0.030;
+    let neck_h = max(g.hinge_y - g.y_desk + u.screen_dims.w * 0.16, 0.08);
+    let neck_yc = g.y_desk + neck_h * 0.5 + 0.004;
+    let neck_d2 = sd_round_rect_sym(vec2<f32>(p.x, p.y - neck_yc), vec2<f32>(0.070, neck_h * 0.5), 0.004);
+    let d_neck = sd_extruded(neck_d2, 0.0042, p.z - neck_z, 0.0012);
+    if (d_neck < res.x) {
+      res = vec2<f32>(d_neck, 1.0);
+    }
+    let foot_zc = neck_z + 0.028;
+    let foot_d2 = sd_round_rect_sym(vec2<f32>(p.x, p.z - foot_zc), vec2<f32>(0.098, 0.084), 0.006);
+    let d_foot = sd_extruded(foot_d2, 0.0028, p.y - (g.y_desk + 0.0028), 0.0008);
+    if (d_foot < res.x) {
+      res = vec2<f32>(d_foot, 1.0);
+    }
+  } else if (shell_kind >= 1.5) {
+    // Side hardware buttons on Phone / Tablet / Foldable rails
+    let half_w = u.screen_dims.z * 0.5;
+    let half_h = u.screen_dims.w * 0.5;
+    let bz = lz + lid_t * 0.5;
+    let d_pwr = sd_extruded(
+      sd_round_rect_sym(vec2<f32>(ly - half_h * 0.18, bz), vec2<f32>(0.009, 0.0012), 0.0008),
+      0.0011,
+      lx - (half_w + 0.0004),
+      0.0003,
+    );
+    let d_vu = sd_extruded(
+      sd_round_rect_sym(vec2<f32>(ly - half_h * 0.28, bz), vec2<f32>(0.0055, 0.0012), 0.0008),
+      0.0011,
+      lx + (half_w + 0.0004),
+      0.0003,
+    );
+    let d_vd = sd_extruded(
+      sd_round_rect_sym(vec2<f32>(ly - half_h * 0.08, bz), vec2<f32>(0.0055, 0.0012), 0.0008),
+      0.0011,
+      lx + (half_w + 0.0004),
+      0.0003,
+    );
+    let d_btn = min(d_pwr, min(d_vu, d_vd));
+    if (d_btn < res.x) {
+      res = vec2<f32>(d_btn, 1.0);
+    }
+  }
 
   if (u.chassis_dims.z > 0.001) {
     let base_w = u.chassis_dims.x;
@@ -495,6 +680,7 @@ fn shade_desk(p: vec3<f32>, rd: vec3<f32>, g: ChassisGeo, uv: vec2<f32>, duv_x: 
   let spec_env = sample_hdri(r_dir, 4.8);
 
   var shadow: f32 = 1.0;
+  let shell_kind = u.cutout_extra.y;
   if (u.chassis_dims.z > 0.001) {
     let base_w = u.chassis_dims.x;
     let base_d = u.chassis_dims.y;
@@ -507,6 +693,18 @@ fn shade_desk(p: vec3<f32>, rd: vec3<f32>, g: ChassisGeo, uv: vec2<f32>, duv_x: 
     let tight_contact = smoothstep(-0.008, 0.018, d_foot);
     let wide_ao = smoothstep(-0.018, 0.105, d_foot);
     shadow = mix(0.08, 1.0, tight_contact) * mix(0.58, 1.0, wide_ao);
+  } else if (shell_kind > 0.5 && shell_kind < 1.5) {
+    let foot_zc = -max(u.cutout_extra.z, 0.016) - 0.002;
+    let d_foot = sd_round_rect_sym(vec2<f32>(p.x, p.z - foot_zc), vec2<f32>(0.098, 0.084), 0.006);
+    shadow = mix(0.10, 1.0, smoothstep(-0.006, 0.020, d_foot)) * mix(0.62, 1.0, smoothstep(-0.015, 0.11, d_foot));
+  } else if (shell_kind >= 1.5) {
+    let d_foot = sd_round_rect_sym(vec2<f32>(p.x, p.z - g.hinge_z), vec2<f32>(u.screen_dims.z * 0.48, max(u.cutout_extra.z, 0.008)), 0.004);
+    shadow = mix(0.14, 1.0, smoothstep(-0.004, 0.014, d_foot)) * mix(0.68, 1.0, smoothstep(-0.01, 0.06, d_foot));
+  }
+  if (u.comp_pos.w > 0.5) {
+    let cp = p.xz - u.comp_pos.xz;
+    let d_comp = sd_round_rect_sym(cp, vec2<f32>(u.comp_screen.z * 0.5, max(u.comp_bezel.w * 1.5, 0.012)), 0.005);
+    shadow = shadow * mix(0.18, 1.0, smoothstep(-0.004, 0.018, d_comp)) * mix(0.72, 1.0, smoothstep(-0.01, 0.07, d_comp));
   }
 
   let col = (albedo * diff_env * 0.92 + spec_env * fresnel * 0.45) * shadow;
@@ -613,10 +811,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
           } else {
             srgb = textureSampleGrad(page_tex, aniso_samp, page_uv, page_dx, page_dy).rgb;
           }
+          srgb = apply_screen_fx(srgb, su, sv, sw / max(sh, 1e-4));
           let linear_screen = pow(max(srgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * u.page_params.w;
           let view_falloff = mix(0.90, 1.0, pow(ndotv, 0.3));
           let screen_col = linear_screen * view_falloff + glass_refl + wide_refl;
-          let edge_aa = smoothstep(0.0, -0.00018, d_screen);
+          let cutout_mask = eval_cutout_mask(
+            lx, ly, sw, sh, lw, lh, u.bezel_dims.x, u.bezel_dims.y, u.cutout_params, u.cutout_extra,
+          );
+          let edge_aa = smoothstep(0.0, -0.00018, d_screen) * cutout_mask;
           front_col = mix(bezel_col, screen_col, edge_aa);
         }
       }
@@ -642,9 +844,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       best_depth = dot(desk_hit_p - ro, u.cam_fwd.xyz);
     }
 
-    let half_w = max(u.chassis_dims.x, u.screen_dims.z) * 0.5 + 0.02;
-    let bmin = vec3<f32>(-half_w, g.y_desk - 0.005, g.z_back - 0.14);
-    let bmax = vec3<f32>(half_w, u.screen_dims.w * 0.55 + 0.03, g.z_front + 0.02);
+    let half_w = max(u.chassis_dims.x, u.screen_dims.z) * 0.5 + 0.04;
+    let bmin = vec3<f32>(-half_w, g.y_desk - 0.005, g.z_back - 0.16);
+    let bmax = vec3<f32>(half_w, u.screen_dims.w * 0.55 + 0.03, g.z_front + 0.04);
     let box_hit = ray_aabb(ro, rd, bmin, bmax);
 
     if (box_hit.y > box_hit.x && box_hit.x < best_t) {
@@ -684,6 +886,122 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
           break;
         }
         t = t + max(m.x * 0.88, 0.00045);
+      }
+    }
+  }
+
+  // Uniform branch: optional companion device for multi-device 3D framing
+  if (u.comp_pos.w > 0.5) {
+    let cy = u.comp_rot.x;
+    let sy_r = u.comp_rot.y;
+    let ct_c = u.comp_rot.z;
+    let st_c = u.comp_rot.w;
+    let ro0 = ro - u.comp_pos.xyz;
+    let cro = vec3<f32>(cy * ro0.x - sy_r * ro0.z, ro0.y, sy_r * ro0.x + cy * ro0.z);
+    let crd = vec3<f32>(cy * rd.x - sy_r * rd.z, rd.y, sy_r * rd.x + cy * rd.z);
+    let csy = vec3<f32>(0.0, ct_c, -st_c);
+    let csn = vec3<f32>(0.0, st_c, ct_c);
+    let cdenom = dot(crd, csn);
+    let ct_plane = -dot(cro, csn) / select(cdenom, -1e-5, abs(cdenom) < 1e-5);
+    let chit = cro + crd * max(ct_plane, 0.0);
+    let clx = chit.x;
+    let cly = dot(chit, csy);
+    let csw = u.comp_screen.x;
+    let csh = u.comp_screen.y;
+    let clw = u.comp_screen.z;
+    let clh = u.comp_screen.w;
+    let cedge = u.comp_bezel.z;
+    let c_uv = vec2<f32>(clamp(clx / csw + 0.5, 0.0, 1.0), clamp(0.5 - cly / csh, 0.0, 1.0));
+    let c_dx = dpdx(c_uv);
+    let c_dy = dpdy(c_uv);
+    var c_hit_front = false;
+
+    if (cdenom < -1e-5 && ct_plane > 0.0 && ct_plane < best_t) {
+      let c_off = vec2<f32>(0.0, (u.comp_bezel.x - u.comp_bezel.y) * 0.5);
+      let cd_lid = sd_round_rect(
+        vec2<f32>(clx, cly) - c_off,
+        vec2<f32>(clw * 0.5, clh * 0.5),
+        vec4<f32>(u.comp_corners.z, u.comp_corners.w, u.comp_corners.z, u.comp_corners.w),
+      );
+      if (cd_lid <= 0.0) {
+        let cd_scr = sd_round_rect(
+          vec2<f32>(clx, cly),
+          vec2<f32>(csw * 0.5, csh * 0.5),
+          vec4<f32>(u.comp_corners.x, u.comp_corners.y, u.comp_corners.x, u.comp_corners.y),
+        );
+        let cd_glass = sd_round_rect(
+          vec2<f32>(clx, cly) - c_off,
+          vec2<f32>(clw * 0.5 - cedge, clh * 0.5 - cedge),
+          vec4<f32>(max(u.comp_corners.z - cedge, 0.0), max(u.comp_corners.w - cedge, 0.0), max(u.comp_corners.z - cedge, 0.0), max(u.comp_corners.w - cedge, 0.0)),
+        );
+        let wn = vec3<f32>(sy_r * csn.z, csn.y, cy * csn.z);
+        let v_dir = -rd;
+        let r_uv = hdri_uv(reflect(-v_dir, wn));
+        let ndotv = clamp(dot(wn, v_dir), 0.0, 1.0);
+        let glare = u.env_params.z;
+        var fcol: vec3<f32>;
+        if (cd_glass > 0.0) {
+          let is_silver = u.env_params.w > 0.5;
+          let rim = select(vec3<f32>(0.18, 0.19, 0.21), vec3<f32>(0.62, 0.63, 0.65), is_silver);
+          fcol = sample_hdri_uv(r_uv, 3.6) * rim;
+        } else {
+          let fresnel = 0.025 + 0.35 * pow(1.0 - ndotv, 4.5);
+          let glass_refl = (sample_hdri_uv(r_uv, 4.8) * 0.65 + sample_hdri_uv(r_uv, 6.8) * 0.35) * fresnel * glare;
+          let wide_refl = sample_hdri_uv(r_uv, 7.5) * (0.004 * glare);
+          let bezel_col = vec3<f32>(0.003, 0.003, 0.004) + glass_refl * 1.4 + wide_refl;
+          if (cd_scr > 0.0) {
+            fcol = bezel_col;
+          } else {
+            let csrgb = textureSampleGrad(comp_page_tex, aniso_samp, c_uv, c_dx, c_dy).rgb;
+            let lin = pow(max(csrgb, vec3<f32>(0.0)), vec3<f32>(2.2)) * u.page_params.w;
+            let view_falloff = mix(0.90, 1.0, pow(ndotv, 0.3));
+            let cmask = eval_cutout_mask(clx, cly, csw, csh, clw, clh, u.comp_bezel.x, u.comp_bezel.y, u.comp_cutout, u.comp_cutout2);
+            let aa = smoothstep(0.0, -0.00018, cd_scr) * cmask;
+            fcol = mix(bezel_col, lin * view_falloff + glass_refl + wide_refl, aa);
+          }
+        }
+        best_t = ct_plane;
+        best_col = fcol;
+        best_depth = dot((ro + rd * ct_plane) - ro, u.cam_fwd.xyz);
+        c_hit_front = true;
+      }
+    }
+
+    let ct_body = max(u.comp_bezel.w, 0.005);
+    let cbmin = vec3<f32>(-clw * 0.5 - 0.01, -clh * 0.55 - 0.01, -ct_body - clh * 0.25);
+    let cbmax = vec3<f32>(clw * 0.5 + 0.01, clh * 0.55 + 0.01, clh * 0.25 + 0.01);
+    let cbox = ray_aabb(cro, crd, cbmin, cbmax);
+    if (cbox.y > cbox.x && cbox.x < best_t) {
+      let c_off = vec2<f32>(0.0, (u.comp_bezel.x - u.comp_bezel.y) * 0.5);
+      let t_max = min(cbox.y, best_t);
+      var t = cbox.x;
+      for (var step: i32 = 0; step < 36; step = step + 1) {
+        if (t >= t_max) { break; }
+        let p = cro + crd * t;
+        let plx = p.x;
+        let ply = dot(p, csy);
+        let plz = dot(p, csn);
+        let d2 = sd_round_rect(vec2<f32>(plx, ply) - c_off, vec2<f32>(clw * 0.5, clh * 0.5), vec4<f32>(u.comp_corners.z, u.comp_corners.w, u.comp_corners.z, u.comp_corners.w));
+        let d = sd_extruded(d2, ct_body * 0.5, plz + ct_body * 0.5 + 0.00015, 0.0009);
+        if (d < 0.00028) {
+          if (c_hit_front && abs(t - ct_plane) < 0.004) { break; }
+          let e = 0.00025;
+          let gx = sd_extruded(sd_round_rect(vec2<f32>(plx + e, ply) - c_off, vec2<f32>(clw * 0.5, clh * 0.5), vec4<f32>(u.comp_corners.z, u.comp_corners.w, u.comp_corners.z, u.comp_corners.w)), ct_body * 0.5, plz + ct_body * 0.5 + 0.00015, 0.0009) - d;
+          let gy = sd_extruded(sd_round_rect(vec2<f32>(plx, ply + e) - c_off, vec2<f32>(clw * 0.5, clh * 0.5), vec4<f32>(u.comp_corners.z, u.comp_corners.w, u.comp_corners.z, u.comp_corners.w)), ct_body * 0.5, plz + ct_body * 0.5 + 0.00015, 0.0009) - d;
+          let gz = sd_extruded(d2, ct_body * 0.5, (plz + e) + ct_body * 0.5 + 0.00015, 0.0009) - d;
+          let ln = normalize(vec3<f32>(gx, gy, gz));
+          let wn0 = vec3<f32>(ln.x, ln.y * ct_c + ln.z * st_c, -ln.y * st_c + ln.z * ct_c);
+          let wn = normalize(vec3<f32>(cy * wn0.x + sy_r * wn0.z, wn0.y, -sy_r * wn0.x + cy * wn0.z));
+          let is_silver = u.env_params.w > 0.5;
+          let albedo = select(vec3<f32>(0.07, 0.072, 0.078), vec3<f32>(0.58, 0.59, 0.61), is_silver);
+          let ndotv = clamp(dot(wn, -rd), 0.0, 1.0);
+          let fres = albedo + (vec3<f32>(1.0) - albedo) * pow(1.0 - ndotv, 5.0);
+          best_t = t;
+          best_col = sample_hdri(reflect(rd, wn), 3.0) * fres * 0.90 + albedo * sample_hdri(wn, 7.5) * 0.14;
+          best_depth = dot((ro + rd * t) - ro, u.cam_fwd.xyz);
+          break;
+        }
+        t = t + max(d * 0.88, 0.00045);
       }
     }
   }
@@ -922,6 +1240,10 @@ struct FinishPackUniforms {
   packed_nv12: u32,
   vignette: f32,
   tone: f32,      // 1 = film tone curve and tint, 0 = neutral
+  ca_strength: f32,
+  _pad0: f32,
+  _pad1: f32,
+  _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: FinishPackUniforms;
@@ -969,8 +1291,8 @@ fn finish_pixel(px: f32, py: f32, inv_res: vec2<f32>, halo_add: vec3<f32>) -> ve
   let r2 = dot(centered, centered);
 
   var col = sample_composited(uv);
-  if (r2 > 0.03) {
-    let ca_shift = centered * r2 * 0.0018;
+  if (u.ca_strength > 0.0 && r2 > 0.03) {
+    let ca_shift = centered * r2 * u.ca_strength;
     col.r = sample_composited(clamp(uv + ca_shift, vec2<f32>(0.0), vec2<f32>(1.0))).r;
     col.b = sample_composited(clamp(uv - ca_shift, vec2<f32>(0.0), vec2<f32>(1.0))).b;
   }
@@ -1121,7 +1443,7 @@ struct FinishRgbaUniforms {
   halation: f32,
   vignette: f32,
   tone: f32,      // 1 = film tone curve and tint, 0 = neutral
-  _pad0: f32,
+  ca_strength: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: FinishRgbaUniforms;
@@ -1168,8 +1490,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let r2 = dot(centered, centered);
 
   var col = sample_composited(in.uv);
-  if (r2 > 0.03) {
-    let ca_shift = centered * r2 * 0.0018;
+  if (u.ca_strength > 0.0 && r2 > 0.03) {
+    let ca_shift = centered * r2 * u.ca_strength;
     col.r = sample_composited(clamp(in.uv + ca_shift, vec2<f32>(0.0), vec2<f32>(1.0))).r;
     col.b = sample_composited(clamp(in.uv - ca_shift, vec2<f32>(0.0), vec2<f32>(1.0))).b;
   }
@@ -1332,8 +1654,10 @@ fn fs_main(in: VsOut) -> Out {
 pub(crate) const SPRITE_WGSL: &str = "
 struct Sprite {
   rect: vec4<f32>,    // x0, y0, x1, y1 in output pixels
-  color: vec4<f32>,   // linear rgb, w = 1 when textured
+  color: vec4<f32>,   // linear rgb, w = mode (0=rect, 1=image, 2=ripple, 3=spotlight)
   params: vec4<f32>,  // x = opacity, y = blur (px), zw = output size (px)
+  shape: vec4<f32>,   // ripple: (radius, width, 0, 0) | spotlight: hole (x0, y0, x1, y1)
+  extra: vec4<f32>,   // spotlight: (corner_radius, feather, 0, 0)
 };
 
 @group(0) @binding(0) var<uniform> sprite: Sprite;
@@ -1377,10 +1701,25 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
 // The finish lays the layer over the finished picture.
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let mode = sprite.color.w;
+  let size_px = max(sprite.rect.zw - sprite.rect.xy, vec2<f32>(1.0));
   var texel = vec4<f32>(sprite.color.rgb, 1.0);
-  if (sprite.color.w > 0.5) {
+  if (mode > 2.5) {
+    let px = mix(sprite.rect.xy, sprite.rect.zw, in.uv);
+    let hole_center = (sprite.shape.xy + sprite.shape.zw) * 0.5;
+    let hole_half = max((sprite.shape.zw - sprite.shape.xy) * 0.5, vec2<f32>(0.5));
+    let r = min(sprite.extra.x, min(hole_half.x, hole_half.y));
+    let q = abs(px - hole_center) - hole_half + vec2<f32>(r);
+    let sdf = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    let soft = max(sprite.extra.y, 1.0);
+    texel.a = smoothstep(-soft * 0.5, soft * 0.5, sdf);
+  } else if (mode > 1.5) {
+    let p = (in.uv - vec2<f32>(0.5)) * size_px;
+    let d = abs(length(p) - sprite.shape.x) - sprite.shape.y * 0.5;
+    let aa = max(fwidth(d), 0.75);
+    texel.a = 1.0 - smoothstep(-aa, aa, d);
+  } else if (mode > 0.5) {
     let blur = sprite.params.y;
-    let size_px = max(sprite.rect.zw - sprite.rect.xy, vec2<f32>(1.0));
     if (blur > 0.25) {
       let texels_per_px = f32(textureDimensions(tex).x) / size_px.x;
       let lod = log2(max(1.0, blur * texels_per_px / 3.0));

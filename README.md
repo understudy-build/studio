@@ -1,6 +1,6 @@
 # studio
 
-Offline GPU renderer and composable Rust workspace that turns captured UI screenshots into 3D optical software films, studio photographs, and deterministic 2D hardware frames without a browser or screen recorder.
+Offline GPU renderer, optical compositor, and hardware-encoding backend that turns captured UI screenshots, live browser recordings, and code-mode motion streams into 3D optical software films, studio photographs, and deterministic 2D hardware frames.
 
 ## Install
 
@@ -40,7 +40,9 @@ studio render examples/understudy.json \
 studio qc film.mp4 --shots examples/understudy.json --contact-sheet qc-sheet.png
 ```
 
-`studio preview` catches framing leaks and legibility problems in under 0.3 s before encoding a full timeline. `studio qc` exits non-zero if `ffprobe` metadata diverges from the shot list, a cut blinks on adjacent frames, non-cut luminance jumps exceed `3.0/255`, or a non-cut frame difference exceeds `18.0`.
+`--page` (and `page_image` in `shots.json`) also accepts a video clip (`.mp4`, `.mov`, `.webm`, `.mkv`) decoded via `ffmpeg` or an image frame sequence (directory or printf pattern like `frames/frame_%04d.png`) so live Playwright/Chrome recordings can be filmed inside 3D hardware with DoF and hardware encoding. Pass `--overlay hud/` (transparent PNG, RGBA frame sequence, or alpha video such as VP9+alpha WebM) to composite an external Chrome HUD in sRGB after the film finish.
+
+`studio preview` catches framing leaks and legibility problems in under 0.3 s before encoding a full timeline. `studio qc` exits non-zero if `ffprobe` metadata diverges from the shot list (or `--stage`, `--expected-frames`, `--expected-fps`), a cut blinks on adjacent frames, non-cut luminance jumps exceed `3.0/255`, or a non-cut frame difference exceeds `18.0`.
 
 ## Render 3D optical photographs
 
@@ -64,9 +66,17 @@ studio photo \
   --scroll 240 \
   --f-number 2.2 \
   -o full.png
+
+# 3D iPhone 18 Pro (with Dynamic Island cutout and side buttons) or multi-device Studio Display + iPhone hero
+studio photo --device iphone-18-pro --recipe full-device --finish silver \
+  --page mobile.png --no-chrome -o iphone.png
+
+studio photo --device studio-display --recipe full-device --finish silver \
+  --page desktop.png --companion-device iphone-18-pro --companion-page mobile.png \
+  -o hero-pair.png
 ```
 
-Available `--recipe` presets: `straight-on`, `low-closeup`, `text-macro`, `edge-macro`, `square-shallow`, `desk-three-quarter`, `full-device`. Any camera flag (`--yaw`, `--pitch`, `--tilt`, `--aim-u`, `--aim-v`, `--focus-u`, `--focus-v`, `--dist-scale`, `--dist-h`, `--f-number`, `--hdri-rot`) overrides the recipe's value. Omitting `--desk-tex` uses a procedural walnut surface.
+Available `--recipe` presets: `straight-on`, `low-closeup`, `text-macro`, `edge-macro`, `square-shallow`, `desk-three-quarter`, `full-device`. 3D ray-cast hardware shells cover MacBook Pro laptops (unibody base, keyboard, ports), Studio Display (aluminum enclosure + L-stand), iPhones (titanium/aluminum band, Dynamic Island, side buttons), iPad Pro, and iPhone Duo, plus `--companion-device` / `--companion-page` (or `companion` in `shots.json`) for multi-device framing on one desk. Any camera flag (`--yaw`, `--pitch`, `--tilt`, `--aim-u`, `--aim-v`, `--focus-u`, `--focus-v`, `--dist-scale`, `--dist-h`, `--f-number`, `--hdri-rot`) overrides the recipe's value; `--page-time <sec>` seeks video/sequence `--page` inputs. Omitting `--desk-tex` uses a procedural walnut surface.
 
 ## Frame screenshots in deterministic 2D hardware
 
@@ -117,6 +127,9 @@ studio stage stage.json --at 0,2.5,6
 
 # The whole film, with a soundtrack; --scale 2 renders a 1080p stage at 4K
 studio stage stage.json --encoder videotoolbox --audio score.wav --scale 2 -o film.mp4
+
+# Stream code-mode per-frame NDJSON transforms over stdin + composite a transparent Chrome overlay
+node choreography.mjs | studio stage stage.json --motion - --overlay hud/ --encoder videotoolbox -o film.mp4
 ```
 
 ```json
@@ -129,22 +142,45 @@ studio stage stage.json --encoder videotoolbox --audio score.wav --scale 2 -o fi
     { "name": "page", "size": [14.4, 9], "position": [0, 0, 0], "rotation_deg": [-90, 0, 0],
       "corner_radius": 0.18, "edge": { "color": "#dddddd", "width": 0.026 },
       "textures": [
-        { "src": "page.en.png" },
-        { "from": 3, "src": "page.ar.png", "wipe": { "duration_sec": 1.4, "from": "right", "caret": { "color": "#ff5a36", "width": 0.03, "glow": 0.2, "glow_radius": 0.26 } } }
+        { "src": "recording.mp4", "loop": false, "start_sec": 0 },
+        { "from": 3, "src": "frames/frame_%04d.png", "fps": 30, "wipe": { "duration_sec": 1.4, "from": "right", "caret": { "color": "#ff5a36", "width": 0.03, "glow": 0.2, "glow_radius": 0.26 } } }
       ] }
   ],
   "overlay": [
+    { "type": "spotlight", "rect": [360, 180, 1200, 720], "dim": 0.55, "radius": 18, "feather": 10 },
+    { "type": "cursor", "x": [[0, 420], [1.2, 960]], "y": [[0, 620], [1.2, 540]], "size": 28,
+      "clicks": [{ "at": 1.2, "duration_sec": 0.45, "radius": 44, "color": "#ff5a36" }] },
+    { "type": "layer", "src": "chrome-hud.webm", "from": 0, "opacity": 1.0 },
     { "type": "text", "text": "Every language.", "center": [960, 540], "font": { "family": "Georgia", "size": 92, "color": "#111111" },
       "rise": { "at": 6, "offset": 22, "blur": 6 }, "stagger": 0.2 }
   ]
 }
 ```
 
-- **Tracks.** Any number field that changes over time takes a constant (`2.6`) or keys (`[[0, 2.6], [5, 12]]`), eased in and out between keys.
+- **Tracks.** Any number field (including `rotation_deg` axes) takes a constant (`2.6`), eased keys (`[[0, 2.6], [5, 12]]`), pre-sampled per-frame values (`[2.6, 2.7, 2.9, ...]`), or `{ "frames": [...], "fps": 60 }`. For external code-mode choreography (springs, beat sync, procedural layouts), pass `--motion motion.ndjson` or `--motion -` (stdin) with one JSON override per line: `{"camera": {"distance": 5.5}, "surfaces": {"page": {"position": [0, 0.2, 0], "rotation_deg": [-85, 4, 0]}}}`.
 - **Camera.** It orbits `target` (Y up): elevation 90 looks straight down, azimuth 0 looks toward -Z, and the vertical field of view is `2·atan(10.125 / focal_mm)`. A point at view depth `z` blurs by `aperture · height · |z − distance| / z` pixels, capped at `max_blur_px`.
-- **Surfaces.** A surface lies in its local XY plane; `rotation_deg: [-90, 0, 0]` lays it on the floor. It is a `color` or a list of `textures` shown from their `from` time. A texture can `wipe` in over the previous one, and can carry a sharper `detail` image for one region, used only while the camera is within `max_distance`. `corner_radius`, `edge`, `feather` (a soft edge, for shadows) and `opacity` shape it; `pool` darkens it away from the stage's light pool, which follows the camera target.
-- **Overlay.** `rect`, `image` and `text` elements in stage pixels, drawn over the finished picture (no vignette or grain) and blended in sRGB like CSS. Text rises in word by word (`rise`, `stagger`, `order`), with an optional `marker` dot and an `underline` that draws in. `fonts` adds TTF or OTF files to the system fonts.
+- **Surfaces.** A surface lies in its local XY plane; `rotation_deg: [-90, 0, 0]` lays it on the floor. It is a `color` or a list of `textures` shown from their `from` time. Each texture `src` can be a PNG/JPEG/SVG, a video clip decoded via `ffmpeg`, or an image frame sequence (directory or printf pattern) with optional `fps`, `loop`, and `start_sec`. A texture can `wipe` in over the previous one, and can carry a sharper `detail` image for one region, used only while the camera is within `max_distance`. `corner_radius`, `edge`, `feather` (a soft edge, for shadows) and `opacity` shape it; `pool` darkens it away from the stage's light pool, which follows the camera target.
+- **Overlay.** `rect`, `image`, `text`, `layer` (external transparent RGBA frame sequence or alpha video such as Chrome VP9+alpha WebM / ProRes 4444), `cursor` (with `style`: `arrow`/`pointer`/`dot` and `clicks` ripple + press dip), `ripple`, and `spotlight` (softly feathered rounded-rect cutout dimming) in stage pixels, drawn over the finished picture (no vignette, tone, or grain) and blended in sRGB like CSS. `fonts` adds TTF or OTF files to the system fonts.
 - **Finish.** `--tone neutral` (the default) keeps colors exact; `--tone film` adds the photographic highlight shoulder. `--vignette` and `--grain` set the rest.
+
+## Pipe external RGBA streams to GPU encoding
+
+`studio pipe` exposes the shared GPU post-finish, optional post-finish sRGB overlay compositor, BT.709 `NV12`/`YUV420p` compute packer, `ffmpeg` VideoToolbox/x264 encoder, and `studio qc` gate directly to external headless Chrome, Playwright, or WebGL frame producers:
+
+```bash
+# Stream packed width*height*4 RGBA8 frames on stdin straight into VideoToolbox H.264 + QC
+node render-frames.mjs | studio pipe \
+  --width 1920 --height 1080 --fps 60 \
+  --encoder videotoolbox --qc \
+  -o render.mp4
+
+# Encode a frame sequence with film finish, transparent Chrome HUD overlay, and audio
+studio pipe --input frames/frame_%04d.png --fps 30 \
+  --tone film --grain 0.015 --vignette 0.08 \
+  --overlay hud/ --audio score.wav \
+  --encoder videotoolbox --qc \
+  -o finished.mp4
+```
 
 ## Workspace architecture
 
@@ -179,7 +215,8 @@ A `shots.json` file deserializes into `ShotList`. See [examples/understudy.json]
 - `clamp_to_screen` defaults to `true`, keeping all four frustum corners inside the active screen so bezels and background never leak into close-up film shots. Set `clamp_to_screen: false` (or `dist_in_screen_heights`) to show hardware edges or the 3D laptop chassis.
 - `align_top: true` pins the top of the frame to the top of the screen so macOS/Safari chrome stays anchored during turns or scrolls.
 - `rack_window: [0.20, 0.52]` restricts focus interpolation (`focus_u`, `focus_v`) to a normalized sub-window of the shot while camera motion continues on the shot's `easing` (`glide`, `ease-out`, `ease-in-out`, or `linear`).
-- `page_image` and `hdri_path` may be embedded in the JSON (relative to the JSON file) so `--page` and `--hdri` can be omitted on the CLI.
+- `page_image` and `hdri_path` may be embedded in the JSON (relative to the JSON file) so `--page` and `--hdri` can be omitted on the CLI; `page_image` can point to a static image, a video clip, or an image frame sequence (with optional `page_fps`, `page_loop`, `page_start_sec`).
+- Shots may optionally attach a 3D screen-space `pointer` (`u`, `v`, `opacity`, `scale`, `click_at`) and `spotlight` (`rect`, `dim`, `radius`) rendered on the tilted display glass before reflections and DoF, and `ShotList` may include a `companion` device (`device`, `page_image`, `offset_m`, `yaw_deg`, `tilt_deg`) for multi-device 3D framing.
 - `validate` prints advisory warnings when a shot is shorter than `2.5s` or scrolls faster than `350` CSS px/s.
 
 ## Encoding and performance

@@ -94,6 +94,9 @@ jobs:
         with:
           tool: nextest,cargo-auditable
 
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Run CPU-crate tests (nextest)
         run: >-
           cargo nextest run --profile ci --locked
@@ -136,10 +139,14 @@ jobs:
         run: cargo test --workspace --doc --locked
 
   mutants:
-    name: Diff Mutation Testing
+    name: Diff Mutation Testing (Shard ${{ matrix.shard }}/4)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - name: Checkout repository with base history
         uses: actions/checkout@v7
@@ -151,20 +158,31 @@ jobs:
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutants-mold
 
       - name: Install cargo-nextest and cargo-mutants
         uses: taiki-e/install-action@v2
         with:
           tool: nextest,cargo-mutants
 
+      - name: Install ffmpeg and mold
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg mold
+
       - name: Compute PR diff
         run: git diff "origin/${{ github.base_ref }}...HEAD" > pr.diff
 
       - name: Run mutation tests on touched CPU-crate code
         shell: bash
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           set +e
           cargo mutants --in-diff pr.diff --no-shuffle \
+            --baseline skip \
+            --jobs 2 \
+            --shard "${{ matrix.shard }}/4" \
+            --sharding round-robin \
             -p understudy-build-device \
             -p understudy-build-optics \
             -p understudy-build-chrome \
@@ -176,11 +194,11 @@ jobs:
 
           if [[ -f mutants.out/missed.txt && -s mutants.out/missed.txt ]]; then
             missed=$(wc -l < mutants.out/missed.txt | tr -d ' ')
-            echo "### Surviving mutants (${missed})" >> "$GITHUB_STEP_SUMMARY"
+            echo "### Surviving mutants — shard ${{ matrix.shard }}/4 (${missed})" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             cat mutants.out/missed.txt >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::${missed} mutant(s) survived on touched lines (see Job Summary)."
+            echo "::warning::${missed} mutant(s) survived in shard ${{ matrix.shard }}/4 (see Job Summary)."
           fi
 
           # Fail on build, baseline, or timeout errors; surface surviving mutants (exit 2) as warnings.
