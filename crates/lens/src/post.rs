@@ -17,6 +17,7 @@ use crate::{
 
 const SCENE_MIPS: u32 = 6;
 const RING_SLOTS: usize = 4;
+pub(crate) const DEFAULT_CA_STRENGTH: f32 = 0.0018;
 
 /// Film-finish settings fixed for the life of an engine.
 #[derive(Debug, Clone, Copy)]
@@ -73,7 +74,7 @@ struct FinishRgbaUniforms {
     halation: f32,
     vignette: f32,
     tone: f32,
-    _pad0: f32,
+    ca_strength: f32,
 }
 
 #[repr(C)]
@@ -90,11 +91,16 @@ struct FinishPackUniforms {
     packed_nv12: u32,
     vignette: f32,
     tone: f32,
+    ca_strength: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
 
 #[derive(Debug)]
 struct YuvPacker {
     pipeline: wgpu::ComputePipeline,
+    bgl: wgpu::BindGroupLayout,
     ubuf: wgpu::Buffer,
     bg: wgpu::BindGroup,
     gpu_buf: wgpu::Buffer,
@@ -111,14 +117,19 @@ pub(crate) struct PostChain {
     half_width: u32,
     half_height: u32,
     finish: Finish,
+    ca_strength: f32,
 
     target: wgpu::TextureView,
+    scene_col_full_view: wgpu::TextureView,
+    dof_half_view: wgpu::TextureView,
+    lin_sampler: wgpu::Sampler,
     downsample_pipeline: wgpu::ComputePipeline,
     downsample_bg: wgpu::BindGroup,
     dof_half_pipeline: wgpu::ComputePipeline,
     dof_half_ubuf: wgpu::Buffer,
     dof_half_bg: wgpu::BindGroup,
     finish_rgba_pipeline: wgpu::RenderPipeline,
+    finish_rgba_bgl: wgpu::BindGroupLayout,
     finish_rgba_ubuf: wgpu::Buffer,
     finish_rgba_bg: wgpu::BindGroup,
 
@@ -425,13 +436,18 @@ impl PostChain {
             half_width: half_w,
             half_height: half_h,
             finish,
+            ca_strength: DEFAULT_CA_STRENGTH,
             target,
+            scene_col_full_view,
+            dof_half_view,
+            lin_sampler: lin_sampler.clone(),
             downsample_pipeline,
             downsample_bg,
             dof_half_pipeline,
             dof_half_ubuf,
             dof_half_bg,
             finish_rgba_pipeline,
+            finish_rgba_bgl,
             finish_rgba_ubuf,
             finish_rgba_bg,
             final_tex,
@@ -439,6 +455,72 @@ impl PostChain {
             staging_buf,
             padded_bytes_per_row,
             yuv_packer,
+        }
+    }
+
+    pub(crate) const fn set_ca_strength(&mut self, ca_strength: f32) {
+        self.ca_strength = ca_strength;
+    }
+
+    /// Rebinds the post-finish sRGB overlay texture view for both RGBA and YUV paths.
+    pub(crate) fn set_overlay_view(&mut self, device: &wgpu::Device, overlay: &wgpu::TextureView) {
+        self.finish_rgba_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("finish-rgba-bg"),
+            layout: &self.finish_rgba_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.finish_rgba_ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_col_full_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.dof_half_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.lin_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(overlay),
+                },
+            ],
+        });
+        if let Some(packer) = &mut self.yuv_packer {
+            packer.bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("finish-pack-bg"),
+                layout: &packer.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: packer.ubuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.scene_col_full_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.dof_half_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.lin_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: packer.gpu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(overlay),
+                    },
+                ],
+            });
         }
     }
 
@@ -508,7 +590,7 @@ impl PostChain {
             halation: self.finish.halation,
             vignette: self.finish.vignette,
             tone: self.finish.tone.uniform(),
-            _pad0: 0.0,
+            ca_strength: self.ca_strength,
         };
         queue.write_buffer(&self.finish_rgba_ubuf, 0, bytemuck::bytes_of(&finish_u));
 
@@ -607,7 +689,7 @@ impl PostChain {
     ) -> Result<(), LensError>
     where
         I: IntoIterator<Item = T>,
-        S: FnMut(&T, &mut wgpu::CommandEncoder, &wgpu::TextureView) -> FrameInfo,
+        S: FnMut(&T, &mut wgpu::CommandEncoder, &wgpu::TextureView) -> Result<FrameInfo, LensError>,
         F: FnMut(u32, &[u8]) -> Result<(), LensError>,
     {
         struct InFlight {
@@ -663,7 +745,7 @@ impl PostChain {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("lens-yuv-enc"),
             });
-            let frame = scene(&item, &mut enc, &self.target);
+            let frame = scene(&item, &mut enc, &self.target)?;
             self.write_dof_uniforms(queue, frame);
             let pack_u = FinishPackUniforms {
                 res: [self.width as f32, self.height as f32],
@@ -677,6 +759,10 @@ impl PostChain {
                 packed_nv12,
                 vignette: self.finish.vignette,
                 tone: self.finish.tone.uniform(),
+                ca_strength: self.ca_strength,
+                _pad0: 0.0,
+                _pad1: 0.0,
+                _pad2: 0.0,
             };
             queue.write_buffer(&packer.ubuf, 0, bytemuck::bytes_of(&pack_u));
             self.encode_mips_and_dof(&mut enc);
@@ -838,6 +924,7 @@ fn build_yuv_packer(
 
     YuvPacker {
         pipeline,
+        bgl,
         ubuf,
         bg,
         gpu_buf,
@@ -845,5 +932,193 @@ fn build_yuv_packer(
         frame_bytes,
         u_word_offset,
         v_word_offset,
+    }
+}
+
+/// GPU compositor for an external straight-alpha sRGB RGBA8 overlay (e.g. rendered by Chrome)
+/// converted to premultiplied sRGB at the output resolution for [`PostChain`] compositing after
+/// film finish.
+#[derive(Debug)]
+pub(crate) struct ExternalOverlay {
+    src_tex: wgpu::Texture,
+    src_dims: (u32, u32),
+    dst_view: wgpu::TextureView,
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    bg: wgpu::BindGroup,
+    sampler: wgpu::Sampler,
+    dirty: bool,
+}
+
+impl ExternalOverlay {
+    pub(crate) fn new(device: &wgpu::Device, out_dims: (u32, u32)) -> Self {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ext-overlay-samp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ext-overlay-bgl"),
+            entries: &[
+                tex_entry(0, wgpu::ShaderStages::FRAGMENT, true),
+                samp_entry(1, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ext-overlay-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ext-overlay-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(shaders::OVERLAY_PREMULT_WGSL.into()),
+        });
+        let pipeline = make_simple_pipeline(device, &pl, &shader, wgpu::TextureFormat::Rgba16Float);
+        let dst_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("ext-overlay-dst"),
+                size: wgpu::Extent3d {
+                    width: out_dims.0.max(1),
+                    height: out_dims.1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let (src_tex, bg) = Self::create_src(device, &bgl, &sampler, (1, 1));
+        Self {
+            src_tex,
+            src_dims: (1, 1),
+            dst_view,
+            pipeline,
+            bgl,
+            bg,
+            sampler,
+            dirty: false,
+        }
+    }
+
+    fn create_src(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        dims: (u32, u32),
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ext-overlay-src"),
+            size: wgpu::Extent3d {
+                width: dims.0.max(1),
+                height: dims.1.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ext-overlay-bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        (tex, bg)
+    }
+
+    pub(crate) const fn view(&self) -> &wgpu::TextureView {
+        &self.dst_view
+    }
+
+    pub(crate) fn write_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        dims: (u32, u32),
+    ) -> Result<(), LensError> {
+        let expected = (dims.0 as usize) * (dims.1 as usize) * 4;
+        if dims.0 == 0 || dims.1 == 0 || rgba.len() != expected {
+            return Err(LensError::TextureUpdate(format!(
+                "expected {expected} RGBA bytes for {}x{} overlay, got {}",
+                dims.0,
+                dims.1,
+                rgba.len()
+            )));
+        }
+        if self.src_dims != dims {
+            let (tex, bg) = Self::create_src(device, &self.bgl, &self.sampler, dims);
+            self.src_tex = tex;
+            self.bg = bg;
+            self.src_dims = dims;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.src_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(dims.0 * 4),
+                rows_per_image: Some(dims.1),
+            },
+            wgpu::Extent3d {
+                width: dims.0,
+                height: dims.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub(crate) fn encode_if_dirty(&mut self, enc: &mut wgpu::CommandEncoder) {
+        if !self.dirty {
+            return;
+        }
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ext-overlay-premult"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(&self.pipeline);
+        rp.set_bind_group(0, &self.bg, &[]);
+        rp.draw(0..3, 0..1);
+        self.dirty = false;
     }
 }

@@ -678,8 +678,28 @@ impl DeviceSpec {
     }
 
     #[must_use]
-    pub fn edge_m(&self) -> f32 {
+    pub const fn edge_m(&self) -> f32 {
         self.edge_mm * 0.001
+    }
+
+    /// Physical enclosure thickness in millimetres for 3D ray-cast hardware shells.
+    #[must_use]
+    pub const fn body_thickness_mm(&self) -> f32 {
+        if let Some(c) = self.laptop_chassis_mm {
+            return c.lid_thickness_mm;
+        }
+        match self.id {
+            DeviceId::StudioDisplay => 16.8,
+            DeviceId::Iphone17 => 7.8,
+            DeviceId::Iphone18Pro | DeviceId::Iphone18ProMax => 8.25,
+            DeviceId::IphoneAir => 5.6,
+            DeviceId::IphoneDuoClosed => 8.8,
+            DeviceId::IphoneDuoOpen | DeviceId::MacbookPro14 => 4.5,
+            DeviceId::IpadPro11 => 5.3,
+            DeviceId::IpadPro13 => 5.1,
+            DeviceId::MacbookPro16 => 4.8,
+            DeviceId::MacbookNeo13 => 3.8,
+        }
     }
 
     /// Logical points per millimetre derived from the active screen width.

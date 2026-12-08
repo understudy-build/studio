@@ -279,7 +279,11 @@ impl PhotoRecipe {
                 ..Default::default()
             },
             page_image: None,
+            page_fps: None,
+            page_loop: false,
+            page_start_sec: 0.0,
             hdri_path: None,
+            companion: None,
             shots: vec![ShotSpec {
                 name: format!("{self:?}"),
                 move_label: "Still".to_owned(),
@@ -299,9 +303,99 @@ impl PhotoRecipe {
                 rack_window: None,
                 align_top: false,
                 clamp_to_screen: clamp,
+                pointer: None,
+                spotlight: None,
             }],
         }
     }
+}
+
+/// Animated pointer and optional click ripple rendered directly on the 3D device screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenPointerSpec {
+    /// Horizontal position in normalized screen UV (`0` left .. `1` right).
+    pub u: ParamCurve,
+    /// Vertical position in normalized screen UV (`0` top .. `1` bottom).
+    pub v: ParamCurve,
+    #[serde(default = "default_one_curve")]
+    pub opacity: ParamCurve,
+    #[serde(default = "default_one_f32")]
+    pub scale: f32,
+    /// Optional normalized shot progress (`0..1`) when a click ripple triggers.
+    #[serde(default)]
+    pub click_at: Option<f32>,
+    /// Ripple duration in seconds (default `0.45`).
+    #[serde(default = "default_ripple_sec")]
+    pub ripple_duration_sec: f32,
+}
+
+/// Dimming spotlight rendered directly on the 3D device screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenSpotlightSpec {
+    /// `[u0, v0, u1, v1]` lit region in normalized screen UV (`0..1`).
+    pub rect: [f32; 4],
+    /// Dimming strength outside the spotlight (`0..1`, default `0.55`).
+    #[serde(default = "default_dim_curve")]
+    pub dim: ParamCurve,
+    /// Corner radius as a fraction of screen height (default `0.025`).
+    #[serde(default = "default_spot_radius")]
+    pub radius: f32,
+}
+
+/// Optional secondary hardware device placed beside the primary device in 3D multi-device framing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompanionSpec {
+    pub device: DeviceId,
+    /// Optional screen image, video, or frame sequence path (relative to `shots.json`).
+    #[serde(default)]
+    pub page_image: Option<String>,
+    /// Optional `[x, y, z]` world-space center offset in metres relative to the primary device;
+    /// when omitted, auto-places the companion on the desk beside the primary device.
+    #[serde(default)]
+    pub offset_m: Option<[f32; 3]>,
+    /// Yaw rotation in degrees toward the camera (default `-16`).
+    #[serde(default = "default_companion_yaw")]
+    pub yaw_deg: f32,
+    /// Tilt-back angle in degrees (default `8`).
+    #[serde(default = "default_companion_tilt")]
+    pub tilt_deg: f32,
+}
+
+const fn default_one_curve() -> ParamCurve {
+    ParamCurve::Const(1.0)
+}
+const fn default_one_f32() -> f32 {
+    1.0
+}
+const fn default_ripple_sec() -> f32 {
+    0.45
+}
+const fn default_dim_curve() -> ParamCurve {
+    ParamCurve::Const(0.55)
+}
+const fn default_spot_radius() -> f32 {
+    0.025
+}
+const fn default_companion_yaw() -> f32 {
+    -16.0
+}
+const fn default_companion_tilt() -> f32 {
+    8.0
+}
+
+/// Evaluated per-frame pointer, click ripple, and spotlight state on the 3D screen.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScreenFxState {
+    pub cursor_u: f32,
+    pub cursor_v: f32,
+    pub cursor_opacity: f32,
+    pub cursor_scale: f32,
+    pub ripple_u: f32,
+    pub ripple_v: f32,
+    pub ripple_progress: f32,
+    pub spotlight_rect: [f32; 4],
+    pub spotlight_dim: f32,
+    pub spotlight_radius: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -339,6 +433,12 @@ pub struct ShotSpec {
     /// Clamp aim inside screen bounds so no bezel or room edge enters the frame (default: true).
     #[serde(default = "default_true")]
     pub clamp_to_screen: bool,
+    /// Optional 3D screen-space cursor and click ripple.
+    #[serde(default)]
+    pub pointer: Option<ScreenPointerSpec>,
+    /// Optional 3D screen-space spotlight dimming outside a region.
+    #[serde(default)]
+    pub spotlight: Option<ScreenSpotlightSpec>,
 }
 
 const fn default_f_number() -> ParamCurve {
@@ -379,8 +479,20 @@ pub struct ShotList {
     /// Optional asset paths so `studio preview` / `studio render` can resolve directly from the JSON.
     #[serde(default)]
     pub page_image: Option<String>,
+    /// Override frame rate when `page_image` (or `--page`) is a video clip or frame sequence.
+    #[serde(default)]
+    pub page_fps: Option<f32>,
+    /// Loop `page_image` (or `--page`) when it is a video clip or frame sequence.
+    #[serde(default)]
+    pub page_loop: bool,
+    /// Start offset into a video clip or frame sequence page texture, in seconds.
+    #[serde(default)]
+    pub page_start_sec: f32,
     #[serde(default)]
     pub hdri_path: Option<String>,
+    /// Optional companion device framed beside the primary device on the same 3D desk.
+    #[serde(default)]
+    pub companion: Option<CompanionSpec>,
     pub shots: Vec<ShotSpec>,
 }
 
@@ -450,6 +562,7 @@ pub struct CameraState {
     pub clamped_aim_u: f32,
     pub clamped_aim_v: f32,
     pub scroll_pt: f32,
+    pub screen_fx: ScreenFxState,
 }
 
 #[derive(Debug, Clone)]
@@ -760,6 +873,8 @@ impl Timeline {
         let focus_dist_m = dot3(sub3(focus_point, cam_pos), fwd);
         let focal_len_m = 0.012 / tan_v; // 35mm-equivalent 24mm sensor height
 
+        let screen_fx = evaluate_screen_fx(shot, e, local as f32 / self.spec.fps as f32);
+
         Ok(CameraState {
             frame_index,
             shot_index: span.index,
@@ -777,8 +892,36 @@ impl Timeline {
             clamped_aim_u,
             clamped_aim_v,
             scroll_pt: shot.scroll_pt.sample(e),
+            screen_fx,
         })
     }
+}
+
+fn evaluate_screen_fx(shot: &ShotSpec, eased: f32, local_t_sec: f32) -> ScreenFxState {
+    let mut fx = ScreenFxState::default();
+    if let Some(ptr) = &shot.pointer {
+        fx.cursor_u = ptr.u.sample(eased);
+        fx.cursor_v = ptr.v.sample(eased);
+        fx.cursor_opacity = ptr.opacity.sample(eased).clamp(0.0, 1.0);
+        fx.cursor_scale = ptr.scale.max(0.2);
+        if let Some(click_p) = ptr.click_at {
+            let click_t = click_p * shot.duration_sec;
+            let dt = local_t_sec - click_t;
+            let dur = ptr.ripple_duration_sec.max(1e-3);
+            if dt >= 0.0 && dt < dur {
+                let click_e = apply_easing(shot.easing, click_p);
+                fx.ripple_u = ptr.u.sample(click_e);
+                fx.ripple_v = ptr.v.sample(click_e);
+                fx.ripple_progress = (dt / dur).clamp(0.001, 1.0);
+            }
+        }
+    }
+    if let Some(spot) = &shot.spotlight {
+        fx.spotlight_rect = spot.rect;
+        fx.spotlight_dim = spot.dim.sample(eased).clamp(0.0, 1.0);
+        fx.spotlight_radius = spot.radius.max(0.0);
+    }
+    fx
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -957,6 +1100,8 @@ mod tests {
             rack_window: None,
             align_top: false,
             clamp_to_screen: true,
+            pointer: None,
+            spotlight: None,
         }
     }
 
@@ -978,7 +1123,11 @@ mod tests {
             screen_brightness: 0.94,
             handheld: HandheldSpec::default(),
             page_image: None,
+            page_fps: None,
+            page_loop: false,
+            page_start_sec: 0.0,
             hdri_path: None,
+            companion: None,
             shots,
         }
     }

@@ -9,8 +9,8 @@ use understudy_build_stage::{Assets, Frame, Paint, Side, SpritePaint, Stage};
 
 use crate::post::{Finish, FrameInfo, PostChain};
 use crate::{
-    GpuContext, LensError, YuvFormat, make_simple_pipeline, samp_entry, shaders, tex_entry,
-    uniform_entry, upload_rgba8_mipmapped,
+    GpuContext, LensError, MipGenerator, MipTexture, YuvFormat, make_simple_pipeline, samp_entry,
+    shaders, tex_entry, uniform_entry,
 };
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -48,6 +48,8 @@ struct SpriteUniforms {
     rect: [f32; 4],
     color: [f32; 4],
     params: [f32; 4],
+    shape: [f32; 4],
+    extra: [f32; 4],
 }
 
 /// A uniform buffer of fixed-stride blocks addressed with dynamic offsets.
@@ -131,11 +133,55 @@ struct Scratch {
     bytes: Vec<u8>,
 }
 
+/// Mutable handle passed to per-frame streaming callbacks so callers can update dynamic video or
+/// frame-sequence textures on [`StageEngine`] between GPU submissions.
+#[derive(Debug)]
+pub struct StageImageUpdater<'a> {
+    queue: &'a wgpu::Queue,
+    textures: &'a mut [MipTexture],
+}
+
+impl StageImageUpdater<'_> {
+    #[must_use]
+    pub fn image_dimensions(&self, index: usize) -> Option<(u32, u32)> {
+        self.textures.get(index).map(MipTexture::dimensions)
+    }
+
+    /// Uploads packed RGBA8 pixels (`w * h * 4` bytes) into texture slot `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::TextureUpdate`] if `index` is out of range or `rgba.len()` does not
+    /// match the slot's dimensions.
+    pub fn update_rgba(&mut self, index: usize, rgba: &[u8]) -> Result<(), LensError> {
+        let tex = self
+            .textures
+            .get_mut(index)
+            .ok_or_else(|| LensError::TextureUpdate(format!("image index {index} out of range")))?;
+        tex.write_rgba(self.queue, rgba)
+    }
+
+    /// Uploads an `RgbaImage` into texture slot `index`, resizing cleanly if dimensions differ.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::TextureUpdate`] if `index` is out of range.
+    pub fn update_image(&mut self, index: usize, img: &RgbaImage) -> Result<(), LensError> {
+        let tex = self
+            .textures
+            .get_mut(index)
+            .ok_or_else(|| LensError::TextureUpdate(format!("image index {index} out of range")))?;
+        tex.write_image(self.queue, img)
+    }
+}
+
 #[derive(Debug)]
 pub struct StageEngine {
     device: wgpu::Device,
     queue: wgpu::Queue,
     post: PostChain,
+    mip_gen: MipGenerator,
+    textures: Vec<MipTexture>,
     surface_pipeline: wgpu::RenderPipeline,
     sprite_pipeline: wgpu::RenderPipeline,
     pack_pipeline: wgpu::RenderPipeline,
@@ -199,50 +245,34 @@ impl StageEngine {
         });
 
         // Upload every image with gamma-correct mips (blits into an sRGB target).
-        let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("stage-mipmap-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::MIPMAP_WGSL.into()),
-        });
-        let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("stage-mip-bgl"),
-            entries: &[
-                tex_entry(0, wgpu::ShaderStages::FRAGMENT, true),
-                samp_entry(1, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let mip_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("stage-mip-pl"),
-            bind_group_layouts: &[Some(&mip_bgl)],
-            immediate_size: 0,
-        });
-        let mip_pipeline = make_simple_pipeline(&device, &mip_pl, &mip_shader, TEXTURE_FORMAT);
+        let mip_gen = MipGenerator::new(&device, TEXTURE_FORMAT, "stage-mip");
         let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("stage-tex-init"),
         });
-        let mut upload = |img: &RgbaImage, label: &str| {
-            upload_rgba8_mipmapped(
-                &device,
-                &queue,
-                &mut init_enc,
-                &mip_pipeline,
-                &mip_bgl,
-                &lin_sampler,
-                img,
-                label,
-                TEXTURE_FORMAT,
-            )
-            .create_view(&wgpu::TextureViewDescriptor::default())
-        };
-        let views: Vec<wgpu::TextureView> = assets
+        let textures: Vec<MipTexture> = assets
             .images
             .iter()
-            .map(|img| upload(img, "stage-image"))
+            .map(|img| {
+                mip_gen.upload_rgba8(
+                    &device,
+                    &queue,
+                    &mut init_enc,
+                    img,
+                    "stage-image",
+                    TEXTURE_FORMAT,
+                )
+            })
             .collect();
-        let blank = upload(
+        let blank_tex = mip_gen.upload_rgba8(
+            &device,
+            &queue,
+            &mut init_enc,
             &RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 0])),
             "stage-blank",
+            TEXTURE_FORMAT,
         );
         queue.submit([init_enc.finish()]);
+        let blank = blank_tex.view();
 
         // Texture triples: previous image (wipes), current image, detail patch.
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -285,20 +315,20 @@ impl StageEngine {
             .bindings
             .iter()
             .map(|b| {
-                let detail = b.detail.map_or(&blank, |d| &views[d]);
+                let detail = b.detail.map_or(blank, |d| textures[d].view());
                 triple(
-                    &views[b.previous],
-                    &views[b.current],
+                    textures[b.previous].view(),
+                    textures[b.current].view(),
                     detail,
                     &surface_sampler,
                 )
             })
             .collect();
-        let image_bgs = views
+        let image_bgs = textures
             .iter()
-            .map(|v| triple(v, v, &blank, &lin_sampler))
+            .map(|t| triple(t.view(), t.view(), blank, &lin_sampler))
             .collect();
-        let blank_bg = triple(&blank, &blank, &blank, &surface_sampler);
+        let blank_bg = triple(blank, blank, blank, &surface_sampler);
 
         let view_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage-view-ubuf"),
@@ -508,6 +538,8 @@ impl StageEngine {
             device,
             queue,
             post,
+            mip_gen,
+            textures,
             surface_pipeline,
             sprite_pipeline,
             pack_pipeline,
@@ -539,170 +571,50 @@ impl StageEngine {
         self.post.can_pack_yuv()
     }
 
-    fn write_uniforms(&self, frame: &Frame, scratch: &mut Scratch) -> FrameInfo {
-        let v = &frame.view;
-        let (pool_center, pool_radius) = v.pool.unwrap_or(([0.0; 3], 0.0));
-        let view_u = ViewUniforms {
-            position: [v.position[0], v.position[1], v.position[2], v.tan_half_vfov],
-            right: [v.right[0], v.right[1], v.right[2], v.aspect],
-            up: [v.up[0], v.up[1], v.up[2], v.near],
-            forward: [v.forward[0], v.forward[1], v.forward[2], v.far],
-            dof: [v.focus, v.coc_scale, v.max_blur_px, 0.0],
-            pool: [pool_center[0], pool_center[1], pool_center[2], pool_radius],
-        };
-        self.queue
-            .write_buffer(&self.view_ubuf, 0, bytemuck::bytes_of(&view_u));
-
-        scratch.quads.clear();
-        scratch.quads.extend(frame.quads.iter().map(|q| {
-            let (color, textured) = match q.paint {
-                Paint::Color(c) => (c, 0.0),
-                Paint::Texture(_) => (self.background, 1.0),
-            };
-            let len = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-            let (edge_rgb, edge_w) = q.edge.unwrap_or(([0.0; 3], 0.0));
-            let (wipe, caret) = q.wipe.map_or(([0.0; 4], [0.0; 4]), |wipe| {
-                let side = match wipe.from {
-                    Side::Right => 1.0,
-                    Side::Left => -1.0,
-                };
-                let (rgb, width, glow, glow_radius) =
-                    wipe.caret.unwrap_or(([0.0; 3], 0.0, 0.0, 0.0));
-                (
-                    [wipe.boundary, side, width, glow_radius],
-                    [rgb[0], rgb[1], rgb[2], glow],
-                )
-            });
-            let (dim, spread) = q.pool.unwrap_or((0.0, 1.0));
-            QuadUniforms {
-                center: [q.center[0], q.center[1], q.center[2], q.opacity],
-                half_u: [q.half_u[0], q.half_u[1], q.half_u[2], q.corner_radius],
-                half_v: [q.half_v[0], q.half_v[1], q.half_v[2], q.feather],
-                color: [color[0], color[1], color[2], textured],
-                edge: [edge_rgb[0], edge_rgb[1], edge_rgb[2], edge_w],
-                wipe,
-                caret,
-                detail: q.detail.unwrap_or([0.0; 4]),
-                extra: [dim, spread, 2.0 * len(q.half_u), 2.0 * len(q.half_v)],
-            }
-        }));
-        self.quads
-            .write(&self.queue, &scratch.quads, &mut scratch.bytes);
-
-        scratch.sprites.clear();
-        scratch.sprites.extend(frame.sprites.iter().map(|s| {
-            let (color, textured) = match s.paint {
-                SpritePaint::Color(c) => (c, 0.0),
-                SpritePaint::Image(_) => ([0.0; 3], 1.0),
-            };
-            SpriteUniforms {
-                rect: s.rect,
-                color: [color[0], color[1], color[2], textured],
-                params: [s.opacity, s.blur_px, self.size[0], self.size[1]],
-            }
-        }));
-        self.sprites
-            .write(&self.queue, &scratch.sprites, &mut scratch.bytes);
-
-        FrameInfo {
-            frame_index: frame.index,
-            max_blur_px: v.max_blur_px,
-        }
+    #[must_use]
+    pub fn image_dimensions(&self, index: usize) -> Option<(u32, u32)> {
+        self.textures.get(index).map(MipTexture::dimensions)
     }
 
-    fn encode_scene(
-        &self,
-        frame: &Frame,
-        enc: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-    ) {
-        let [r, g, b] = self.background.map(f64::from);
-        // Past every surface the scene is at infinite depth, where the blur reaches coc_scale.
-        let far_coc = f64::from(frame.view.coc_scale.min(frame.view.max_blur_px));
-        let attachment = |view, clear| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        };
-        {
-            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage-pass"),
-                color_attachments: &[
-                    attachment(&self.color_view, wgpu::Color { r, g, b, a: 1.0 }),
-                    attachment(
-                        &self.coc_view,
-                        wgpu::Color {
-                            r: far_coc,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 1.0,
-                        },
-                    ),
-                ],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(&self.surface_pipeline);
-            rp.set_bind_group(0, &self.view_bg, &[]);
-            for (i, q) in frame.quads.iter().enumerate() {
-                if q.opacity <= 0.0 {
-                    continue;
-                }
-                let tex_bg = match q.paint {
-                    Paint::Texture(binding_idx) => &self.binding_bgs[binding_idx],
-                    Paint::Color(_) => &self.blank_bg,
-                };
-                rp.set_bind_group(1, &self.quads.bg, &[self.quads.offset(i)]);
-                rp.set_bind_group(2, tex_bg, &[]);
-                rp.draw(0..6, 0..1);
-            }
-        }
-        {
-            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage-overlay"),
-                color_attachments: &[attachment(&self.overlay_view, wgpu::Color::TRANSPARENT)],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(&self.sprite_pipeline);
-            for (i, s) in frame.sprites.iter().enumerate() {
-                let tex_bg = match s.paint {
-                    SpritePaint::Image(img) => &self.image_bgs[img],
-                    SpritePaint::Color(_) => &self.blank_bg,
-                };
-                rp.set_bind_group(0, &self.sprites.bg, &[self.sprites.offset(i)]);
-                rp.set_bind_group(1, tex_bg, &[]);
-                rp.draw(0..6, 0..1);
-            }
-        }
-        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("stage-pack"),
-            color_attachments: &[attachment(target, wgpu::Color::BLACK)],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        rp.set_pipeline(&self.pack_pipeline);
-        rp.set_bind_group(0, &self.pack_bg, &[]);
-        rp.draw(0..3, 0..1);
+    /// Uploads packed RGBA8 pixels (`w * h * 4` bytes) into texture slot `index` and schedules
+    /// GPU mipmap regeneration on the next render pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::TextureUpdate`] if `index` is out of range or `rgba.len()` does not
+    /// match the slot's dimensions.
+    pub fn update_image_rgba(&mut self, index: usize, rgba: &[u8]) -> Result<(), LensError> {
+        let tex = self
+            .textures
+            .get_mut(index)
+            .ok_or_else(|| LensError::TextureUpdate(format!("image index {index} out of range")))?;
+        tex.write_rgba(&self.queue, rgba)
+    }
+
+    /// Uploads an `RgbaImage` into texture slot `index`, resizing cleanly if dimensions differ.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError::TextureUpdate`] if `index` is out of range.
+    pub fn update_image(&mut self, index: usize, img: &RgbaImage) -> Result<(), LensError> {
+        let tex = self
+            .textures
+            .get_mut(index)
+            .ok_or_else(|| LensError::TextureUpdate(format!("image index {index} out of range")))?;
+        tex.write_image(&self.queue, img)
+    }
+
+    fn write_uniforms(&self, frame: &Frame, scratch: &mut Scratch) -> FrameInfo {
+        write_stage_uniforms(
+            &self.queue,
+            &self.view_ubuf,
+            &self.quads,
+            &self.sprites,
+            self.background,
+            self.size,
+            frame,
+            scratch,
+        )
     }
 
     /// Renders one frame and returns packed `width * height * 4` RGBA8 bytes.
@@ -714,10 +626,33 @@ impl StageEngine {
         let mut scratch = std::mem::take(&mut self.scratch);
         let info = self.write_uniforms(frame, &mut scratch);
         self.scratch = scratch;
-        self.post
-            .render_rgba(&self.device, &self.queue, info, |enc, target| {
-                self.encode_scene(frame, enc, target);
-            })
+        let device = &self.device;
+        let queue = &self.queue;
+        let mip_gen = &self.mip_gen;
+        let textures = &mut self.textures;
+        let pass_ctx = StagePassRefs {
+            surface_pipeline: &self.surface_pipeline,
+            sprite_pipeline: &self.sprite_pipeline,
+            pack_pipeline: &self.pack_pipeline,
+            view_bg: &self.view_bg,
+            quads: &self.quads,
+            sprites: &self.sprites,
+            binding_bgs: &self.binding_bgs,
+            image_bgs: &self.image_bgs,
+            blank_bg: &self.blank_bg,
+            pack_bg: &self.pack_bg,
+            color_view: &self.color_view,
+            coc_view: &self.coc_view,
+            depth_view: &self.depth_view,
+            overlay_view: &self.overlay_view,
+            background: self.background,
+        };
+        self.post.render_rgba(device, queue, info, |enc, target| {
+            for tex in textures.iter_mut() {
+                tex.regenerate_if_dirty(device, enc, mip_gen);
+            }
+            pass_ctx.encode_scene(frame, enc, target);
+        })
     }
 
     /// Renders one frame and returns it as an `RgbaImage`.
@@ -748,21 +683,299 @@ impl StageEngine {
         I: IntoIterator<Item = Frame>,
         F: FnMut(u32, &[u8]) -> Result<(), LensError>,
     {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let result = self.post.render_stream_yuv(
-            &self.device,
-            &self.queue,
+        self.render_stream_yuv_with(
             frames,
             format,
-            |frame, enc, target| {
-                let info = self.write_uniforms(frame, &mut scratch);
-                self.encode_scene(frame, enc, target);
-                info
+            |_updater, frame| Ok(frame.clone()),
+            on_frame,
+        )
+    }
+
+    /// Pipelined GPU render allowing callers to update dynamic surface or overlay textures before
+    /// each frame is encoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LensError`] if dimensions are incompatible with GPU YUV packing, `prepare` or
+    /// `on_frame` fails, or readback fails.
+    pub fn render_stream_yuv_with<T, I, P, F>(
+        &mut self,
+        items: I,
+        format: YuvFormat,
+        mut prepare: P,
+        on_frame: F,
+    ) -> Result<(), LensError>
+    where
+        I: IntoIterator<Item = T>,
+        P: FnMut(&mut StageImageUpdater<'_>, &T) -> Result<Frame, LensError>,
+        F: FnMut(u32, &[u8]) -> Result<(), LensError>,
+    {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let device = &self.device;
+        let queue = &self.queue;
+        let mip_gen = &self.mip_gen;
+        let textures = &mut self.textures;
+        let view_ubuf = &self.view_ubuf;
+        let quads = &self.quads;
+        let sprites = &self.sprites;
+        let background = self.background;
+        let size = self.size;
+        let pass_ctx = StagePassRefs {
+            surface_pipeline: &self.surface_pipeline,
+            sprite_pipeline: &self.sprite_pipeline,
+            pack_pipeline: &self.pack_pipeline,
+            view_bg: &self.view_bg,
+            quads,
+            sprites,
+            binding_bgs: &self.binding_bgs,
+            image_bgs: &self.image_bgs,
+            blank_bg: &self.blank_bg,
+            pack_bg: &self.pack_bg,
+            color_view: &self.color_view,
+            coc_view: &self.coc_view,
+            depth_view: &self.depth_view,
+            overlay_view: &self.overlay_view,
+            background,
+        };
+        let result = self.post.render_stream_yuv(
+            device,
+            queue,
+            items,
+            format,
+            |item, enc, target| {
+                let frame = {
+                    let mut updater = StageImageUpdater { queue, textures };
+                    prepare(&mut updater, item)?
+                };
+                for tex in textures.iter_mut() {
+                    tex.regenerate_if_dirty(device, enc, mip_gen);
+                }
+                let info = write_stage_uniforms(
+                    queue,
+                    view_ubuf,
+                    quads,
+                    sprites,
+                    background,
+                    size,
+                    &frame,
+                    &mut scratch,
+                );
+                pass_ctx.encode_scene(&frame, enc, target);
+                Ok(info)
             },
             on_frame,
         );
         self.scratch = scratch;
         result
+    }
+}
+
+struct StagePassRefs<'a> {
+    surface_pipeline: &'a wgpu::RenderPipeline,
+    sprite_pipeline: &'a wgpu::RenderPipeline,
+    pack_pipeline: &'a wgpu::RenderPipeline,
+    view_bg: &'a wgpu::BindGroup,
+    quads: &'a Blocks,
+    sprites: &'a Blocks,
+    binding_bgs: &'a [wgpu::BindGroup],
+    image_bgs: &'a [wgpu::BindGroup],
+    blank_bg: &'a wgpu::BindGroup,
+    pack_bg: &'a wgpu::BindGroup,
+    color_view: &'a wgpu::TextureView,
+    coc_view: &'a wgpu::TextureView,
+    depth_view: &'a wgpu::TextureView,
+    overlay_view: &'a wgpu::TextureView,
+    background: [f32; 3],
+}
+
+impl StagePassRefs<'_> {
+    fn encode_scene(
+        &self,
+        frame: &Frame,
+        enc: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+    ) {
+        let [r, g, b] = self.background.map(f64::from);
+        let far_coc = f64::from(frame.view.coc_scale.min(frame.view.max_blur_px));
+        let attachment = |view, clear| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("stage-pass"),
+                color_attachments: &[
+                    attachment(self.color_view, wgpu::Color { r, g, b, a: 1.0 }),
+                    attachment(
+                        self.coc_view,
+                        wgpu::Color {
+                            r: far_coc,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        },
+                    ),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(self.surface_pipeline);
+            rp.set_bind_group(0, self.view_bg, &[]);
+            for (i, q) in frame.quads.iter().enumerate() {
+                if q.opacity <= 0.0 {
+                    continue;
+                }
+                let tex_bg = match q.paint {
+                    Paint::Texture(binding_idx) => &self.binding_bgs[binding_idx],
+                    Paint::Color(_) => self.blank_bg,
+                };
+                rp.set_bind_group(1, &self.quads.bg, &[self.quads.offset(i)]);
+                rp.set_bind_group(2, tex_bg, &[]);
+                rp.draw(0..6, 0..1);
+            }
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("stage-overlay"),
+                color_attachments: &[attachment(self.overlay_view, wgpu::Color::TRANSPARENT)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(self.sprite_pipeline);
+            for (i, s) in frame.sprites.iter().enumerate() {
+                let tex_bg = match s.paint {
+                    SpritePaint::Image(img) => &self.image_bgs[img],
+                    SpritePaint::Color(_)
+                    | SpritePaint::Ripple { .. }
+                    | SpritePaint::Spotlight { .. } => self.blank_bg,
+                };
+                rp.set_bind_group(0, &self.sprites.bg, &[self.sprites.offset(i)]);
+                rp.set_bind_group(1, tex_bg, &[]);
+                rp.draw(0..6, 0..1);
+            }
+        }
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("stage-pack"),
+            color_attachments: &[attachment(target, wgpu::Color::BLACK)],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(self.pack_pipeline);
+        rp.set_bind_group(0, self.pack_bg, &[]);
+        rp.draw(0..3, 0..1);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs per-frame stage view, quad, and sprite uniform buffers with disjoint borrows"
+)]
+fn write_stage_uniforms(
+    queue: &wgpu::Queue,
+    view_ubuf: &wgpu::Buffer,
+    quads: &Blocks,
+    sprites: &Blocks,
+    background: [f32; 3],
+    size: [f32; 2],
+    frame: &Frame,
+    scratch: &mut Scratch,
+) -> FrameInfo {
+    let v = &frame.view;
+    let (pool_center, pool_radius) = v.pool.unwrap_or(([0.0; 3], 0.0));
+    let view_u = ViewUniforms {
+        position: [v.position[0], v.position[1], v.position[2], v.tan_half_vfov],
+        right: [v.right[0], v.right[1], v.right[2], v.aspect],
+        up: [v.up[0], v.up[1], v.up[2], v.near],
+        forward: [v.forward[0], v.forward[1], v.forward[2], v.far],
+        dof: [v.focus, v.coc_scale, v.max_blur_px, 0.0],
+        pool: [pool_center[0], pool_center[1], pool_center[2], pool_radius],
+    };
+    queue.write_buffer(view_ubuf, 0, bytemuck::bytes_of(&view_u));
+
+    scratch.quads.clear();
+    scratch.quads.extend(frame.quads.iter().map(|q| {
+        let (color, textured) = match q.paint {
+            Paint::Color(c) => (c, 0.0),
+            Paint::Texture(_) => (background, 1.0),
+        };
+        let len = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let (edge_rgb, edge_w) = q.edge.unwrap_or(([0.0; 3], 0.0));
+        let (wipe, caret) = q.wipe.map_or(([0.0; 4], [0.0; 4]), |wipe| {
+            let wipe_dir = match wipe.from {
+                Side::Right => 1.0,
+                Side::Left => -1.0,
+            };
+            let (rgb, width, glow, glow_radius) = wipe.caret.unwrap_or(([0.0; 3], 0.0, 0.0, 0.0));
+            (
+                [wipe.boundary, wipe_dir, width, glow_radius],
+                [rgb[0], rgb[1], rgb[2], glow],
+            )
+        });
+        let (dim, spread) = q.pool.unwrap_or((0.0, 1.0));
+        QuadUniforms {
+            center: [q.center[0], q.center[1], q.center[2], q.opacity],
+            half_u: [q.half_u[0], q.half_u[1], q.half_u[2], q.corner_radius],
+            half_v: [q.half_v[0], q.half_v[1], q.half_v[2], q.feather],
+            color: [color[0], color[1], color[2], textured],
+            edge: [edge_rgb[0], edge_rgb[1], edge_rgb[2], edge_w],
+            wipe,
+            caret,
+            detail: q.detail.unwrap_or([0.0; 4]),
+            extra: [dim, spread, 2.0 * len(q.half_u), 2.0 * len(q.half_v)],
+        }
+    }));
+    quads.write(queue, &scratch.quads, &mut scratch.bytes);
+
+    scratch.sprites.clear();
+    scratch.sprites.extend(frame.sprites.iter().map(|s| {
+        let (color, mode, shape, extra) = match s.paint {
+            SpritePaint::Color(c) => (c, 0.0, [0.0; 4], [0.0; 4]),
+            SpritePaint::Image(_) => ([0.0; 3], 1.0, [0.0; 4], [0.0; 4]),
+            SpritePaint::Ripple {
+                color,
+                radius_px,
+                width_px,
+            } => (color, 2.0, [radius_px, width_px, 0.0, 0.0], [0.0; 4]),
+            SpritePaint::Spotlight {
+                color,
+                hole,
+                radius_px,
+                feather_px,
+            } => (color, 3.0, hole, [radius_px, feather_px, 0.0, 0.0]),
+        };
+        SpriteUniforms {
+            rect: s.rect,
+            color: [color[0], color[1], color[2], mode],
+            params: [s.opacity, s.blur_px, size[0], size[1]],
+            shape,
+            extra,
+        }
+    }));
+    sprites.write(queue, &scratch.sprites, &mut scratch.bytes);
+
+    FrameInfo {
+        frame_index: frame.index,
+        max_blur_px: v.max_blur_px,
     }
 }
 
@@ -816,5 +1029,177 @@ mod tests {
         );
         let red = px(10, 10);
         assert!(red[0] > 240 && red[1] < 30, "overlay draws on top: {red:?}");
+    }
+
+    #[test]
+    fn updates_dynamic_sequence_surface_texture_across_frames_on_gpu() {
+        let dir = std::env::temp_dir().join(format!("studio-stage-dyn-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let seq_dir = dir.join("frames");
+        std::fs::create_dir_all(&seq_dir).unwrap();
+        RgbaImage::from_pixel(64, 64, image::Rgba([240, 20, 20, 255]))
+            .save(seq_dir.join("0000.png"))
+            .unwrap();
+        RgbaImage::from_pixel(64, 64, image::Rgba([20, 240, 20, 255]))
+            .save(seq_dir.join("0001.png"))
+            .unwrap();
+
+        let stage: Stage = serde_json::from_str(
+            r##"{
+                "width": 320, "height": 180, "fps": 10, "duration_sec": 0.2,
+                "background": "#000000",
+                "camera": { "target": [0, 0, 0], "distance": 10, "elevation_deg": 0 },
+                "surfaces": [{
+                    "name": "clip",
+                    "size": [6, 3],
+                    "position": [0, 0, 0],
+                    "textures": [{ "src": "frames", "fps": 10 }]
+                }]
+            }"##,
+        )
+        .unwrap();
+        let assets = stage.prepare(&dir, 1.0).unwrap();
+        assert!(assets.has_dynamic_media());
+
+        let finish = Finish {
+            grain_strength: 0.0,
+            halation: 0.0,
+            vignette: 0.0,
+            tone: Tone::Neutral,
+        };
+        let mut engine =
+            StageEngine::new(GpuContext::new().unwrap(), &stage, &assets, finish).unwrap();
+        let img0 = engine.render_image(&stage.frame(0, &assets)).unwrap();
+        for (idx, img) in assets.sample_dynamic_at(0.15).unwrap() {
+            engine.update_image(idx, &img).unwrap();
+        }
+        let img1 = engine.render_image(&stage.frame(1, &assets)).unwrap();
+
+        let c0 = img0.get_pixel(160, 90).0;
+        let c1 = img1.get_pixel(160, 90).0;
+        assert!(c0[0] > 200 && c0[1] < 50, "frame 0 should be red: {c0:?}");
+        assert!(c1[1] > 200 && c1[0] < 50, "frame 1 should be green: {c1:?}");
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn composites_transparent_chrome_overlay_layer_in_srgb_after_finish() {
+        let dir = std::env::temp_dir().join(format!("studio-stage-hud-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let hud_dir = dir.join("hud");
+        std::fs::create_dir_all(&hud_dir).unwrap();
+
+        let mut f0 = RgbaImage::from_pixel(320, 180, image::Rgba([0, 0, 0, 0]));
+        for y in 0..32 {
+            for x in 0..64 {
+                f0.put_pixel(x, y, image::Rgba([255, 90, 54, 255]));
+            }
+        }
+        f0.save(hud_dir.join("0000.png")).unwrap();
+
+        let mut f1 = RgbaImage::from_pixel(320, 180, image::Rgba([0, 0, 0, 0]));
+        for y in 0..32 {
+            for x in 0..64 {
+                f1.put_pixel(x, y, image::Rgba([30, 200, 255, 255]));
+            }
+        }
+        f1.save(hud_dir.join("0001.png")).unwrap();
+
+        let stage: Stage = serde_json::from_str(
+            r##"{
+                "width": 320, "height": 180, "fps": 10, "duration_sec": 0.2,
+                "background": "#000000",
+                "camera": { "target": [0, 0, 0], "distance": 10, "elevation_deg": 0 },
+                "surfaces": [{ "name": "card", "size": [6, 3], "position": [0, 0, 0], "color": "#204080" }],
+                "overlay": [{ "type": "layer", "src": "hud", "fps": 10 }]
+            }"##,
+        )
+        .unwrap();
+        let assets = stage.prepare(&dir, 1.0).unwrap();
+        assert!(assets.has_dynamic_media());
+
+        // Use heavy film tone + vignette + grain to confirm the overlay layer is unaffected.
+        let finish = Finish {
+            grain_strength: 0.04,
+            halation: 0.05,
+            vignette: 0.5,
+            tone: Tone::Film,
+        };
+        let mut engine =
+            StageEngine::new(GpuContext::new().unwrap(), &stage, &assets, finish).unwrap();
+        let img0 = engine.render_image(&stage.frame(0, &assets)).unwrap();
+        for (idx, img) in assets.sample_dynamic_at(0.15).unwrap() {
+            engine.update_image(idx, &img).unwrap();
+        }
+        let img1 = engine.render_image(&stage.frame(1, &assets)).unwrap();
+
+        let p0 = img0.get_pixel(12, 12).0;
+        let p1 = img1.get_pixel(12, 12).0;
+        assert!(
+            p0[0] >= 253 && p0[1].abs_diff(90) <= 2 && p0[2].abs_diff(54) <= 2,
+            "frame 0 HUD pixel should land in exact sRGB: {p0:?}"
+        );
+        assert!(
+            p1[0].abs_diff(30) <= 2 && p1[1].abs_diff(200) <= 2 && p1[2] >= 253,
+            "frame 1 HUD pixel should advance to cyan in exact sRGB: {p1:?}"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn renders_spotlight_cursor_and_click_ripple_on_gpu() {
+        let stage: Stage = serde_json::from_str(
+            r##"{
+                "width": 320, "height": 180, "fps": 10, "duration_sec": 1.0,
+                "background": "#ffffff",
+                "camera": { "target": [0, 0, 0], "distance": 10, "elevation_deg": 0 },
+                "surfaces": [{ "name": "bg", "size": [20, 12], "position": [0, 0, 0], "color": "#f0f0f0" }],
+                "overlay": [
+                    { "type": "spotlight", "rect": [100, 40, 120, 100], "dim": 0.7, "radius": 8, "feather": 2 },
+                    { "type": "cursor", "x": [[0, 160], [1, 160]], "y": 90, "size": 24,
+                      "clicks": [{ "at": 0.1, "duration_sec": 0.5, "radius": 36, "width": 4, "color": "#ff5a36" }] }
+                ]
+            }"##,
+        )
+        .unwrap();
+        stage.validate().unwrap();
+        let assets = stage.prepare(Path::new("."), 1.0).unwrap();
+        let finish = Finish {
+            grain_strength: 0.0,
+            halation: 0.0,
+            vignette: 0.0,
+            tone: Tone::Neutral,
+        };
+        let mut engine =
+            StageEngine::new(GpuContext::new().unwrap(), &stage, &assets, finish).unwrap();
+        let img = engine.render_image(&stage.frame(2, &assets)).unwrap();
+
+        let outside = img.get_pixel(20, 20).0;
+        let inside = img.get_pixel(125, 65).0;
+        assert!(
+            outside[0] < 100 && inside[0] > 210,
+            "spotlight should dim outside ({outside:?}) and preserve lit region ({inside:?})"
+        );
+        // Check that cursor + ripple left visible dark/accent pixels around (160, 90)
+        let mut saw_accent = false;
+        let mut saw_cursor = false;
+        for y in 65..120 {
+            for x in 135..195 {
+                let p = img.get_pixel(x, y).0;
+                if p[0] > 180 && p[0] > p[2].saturating_add(50) {
+                    saw_accent = true;
+                }
+                if p[0] < 60 && p[1] < 60 && p[2] < 60 {
+                    saw_cursor = true;
+                }
+            }
+        }
+        assert!(saw_cursor, "expected cursor arrow pixels around (160, 90)");
+        assert!(
+            saw_accent,
+            "expected orange click ripple pixels around (160, 90)"
+        );
     }
 }
