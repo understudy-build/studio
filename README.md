@@ -42,7 +42,7 @@ studio qc film.mp4 --shots examples/understudy.json --contact-sheet qc-sheet.png
 
 `--page` (and `page_image` in `shots.json`) also accepts a video clip (`.mp4`, `.mov`, `.webm`, `.mkv`) decoded via `ffmpeg` or an image frame sequence (directory or printf pattern like `frames/frame_%04d.png`) so live Playwright/Chrome recordings can be filmed inside 3D hardware with DoF and hardware encoding. Pass `--overlay hud/` (transparent PNG, RGBA frame sequence, or alpha video such as VP9+alpha WebM) to composite an external Chrome HUD in sRGB after the film finish.
 
-`studio preview` catches framing leaks and legibility problems in under 0.3 s before encoding a full timeline. `studio qc` exits non-zero if `ffprobe` metadata diverges from the shot list (or `--stage`, `--expected-frames`, `--expected-fps`), a cut blinks on adjacent frames, non-cut luminance jumps exceed `3.0/255`, or a non-cut frame difference exceeds `18.0`.
+`studio preview` catches framing leaks and legibility problems in under 0.3 s before encoding a full timeline. Pass `--finish <space-black|silver>` and `--companion-device <slug>` / `--companion-page <path>` (or set `companion` in `shots.json`) to preview batched hardware stills and optical brackets; single-frame shots (`start_frame == end_frame`) render once (`shot-{n}.png`) instead of duplicating start/end tiles. `studio qc` exits non-zero if `ffprobe` metadata diverges from the shot list (or `--stage`, `--expected-frames`, `--expected-fps`), a cut blinks on adjacent frames, non-cut luminance jumps exceed `3.0/255`, or a non-cut frame difference exceeds `18.0`.
 
 ## Render 3D optical photographs
 
@@ -76,7 +76,7 @@ studio photo --device studio-display --recipe full-device --finish silver \
   -o hero-pair.png
 ```
 
-Available `--recipe` presets: `straight-on`, `low-closeup`, `text-macro`, `edge-macro`, `square-shallow`, `desk-three-quarter`, `full-device`. 3D ray-cast hardware shells cover MacBook Pro laptops (unibody base, keyboard, ports), Studio Display (aluminum enclosure + L-stand), iPhones (titanium/aluminum band, Dynamic Island, side buttons), iPad Pro, and iPhone Duo, plus `--companion-device` / `--companion-page` (or `companion` in `shots.json`) for multi-device framing on one desk. Any camera flag (`--yaw`, `--pitch`, `--tilt`, `--aim-u`, `--aim-v`, `--focus-u`, `--focus-v`, `--dist-scale`, `--dist-h`, `--f-number`, `--hdri-rot`) overrides the recipe's value; `--page-time <sec>` seeks video/sequence `--page` inputs. Omitting `--desk-tex` uses a procedural walnut surface.
+Available `--recipe` presets: `straight-on`, `low-closeup`, `text-macro`, `edge-macro`, `square-shallow`, `desk-three-quarter`, `full-device`. 3D ray-cast hardware shells cover MacBook Pro laptops (unibody base, keyboard, ports), Studio Display (aluminum enclosure + L-stand), iPhones (titanium/aluminum band, Dynamic Island, side buttons), iPad Pro, and iPhone Duo, plus `--companion-device` / `--companion-page` (or `companion` in `shots.json`) for multi-device framing on one desk. Any camera flag (`--yaw`, `--pitch`, `--tilt`, `--aim-u`, `--aim-v`, `--focus-u`, `--focus-v`, `--dist-scale`, `--dist-h`, `--f-number`, `--hdri-rot`) overrides the recipe's value; `--page-time <sec>` seeks video/sequence `--page` inputs. Omitting `--desk-tex` uses a procedural walnut surface. Pass `--qc` to evaluate in-memory screen-fill and legibility checks on the rendered image, print a JSON summary (`passed`, `screen_fill`, `legibility`), and exit non-zero on legibility failures or clamped screen-fill leaks.
 
 ## Frame screenshots in deterministic 2D hardware
 
@@ -117,13 +117,23 @@ Manifest format (`camelCase` keys):
 
 `cropTop` and `sliceH` are in logical CSS pixels; `stitch` multiplies by `scale` and resolves relative `file` paths against the manifest directory.
 
+## Build contact sheets
+
+`studio sheet` decodes any mix of images in parallel and tiles them into an aspect-ratio-safe contact sheet PNG (letterboxing or pillarboxing frames whose aspect ratio differs from the first image onto `#0a0a0c` instead of stretching):
+
+```bash
+studio sheet shot-1.png shot-2.png mobile.png -o sheet.png --cols 3 --tile-width 720 --gap 8
+```
+
+When `--cols` is omitted, it defaults to `1` for a single image, `2` for 2–4 images, and `3` for 5+. Defaults: `--tile-width 720`, `--gap 8`.
+
 ## Film a stage
 
 A stage is a set of flat surfaces (screenshots, cards, a floor) filmed by one orbit camera, plus a flat overlay for titles. Every property is a track over time, so `studio stage` renders any frame directly and a film re-renders in seconds.
 
 ```bash
-# Review frames at chosen times, as PNGs next to the stage file
-studio stage stage.json --at 0,2.5,6
+# Review frames at chosen times, plus an in-memory contact sheet (no re-decode)
+studio stage stage.json --at 0,2.5,6 --contact-sheet review-sheet.png --sheet-cols 3 --sheet-tile-width 720
 
 # The whole film, with a soundtrack; --scale 2 renders a 1080p stage at 4K
 studio stage stage.json --encoder videotoolbox --audio score.wav --scale 2 -o film.mp4

@@ -29,8 +29,8 @@ use understudy_build_optics::{
     ShotSpec, ThemeMode, Timeline,
 };
 use understudy_build_qc::{
-    ContactSheetOptions, QcError, VideoQcConfig, build_contact_sheet, check_legibility,
-    check_screen_fill, verify_video,
+    ContactSheetOptions, LegibilityReport, QcError, ScreenFillReport, VideoQcConfig,
+    build_contact_sheet, check_legibility, check_screen_fill, verify_video,
 };
 use understudy_build_stage::{
     Assets, DynamicMedia, MediaError, MediaKind, MediaOptions, MediaStream, MotionStream,
@@ -152,7 +152,7 @@ impl CliPreset {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliFinish {
     SpaceBlack,
     Silver,
@@ -221,6 +221,21 @@ enum Commands {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Tile multiple images into an aspect-ratio-safe contact sheet PNG.
+    Sheet {
+        /// Input image paths to tile into the contact sheet.
+        #[arg(required = true)]
+        images: Vec<PathBuf>,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Number of columns (default: 1 for 1 image, 2 for 2-4, 3 for 5+).
+        #[arg(long)]
+        cols: Option<u32>,
+        #[arg(long, default_value_t = 720)]
+        tile_width: u32,
+        #[arg(long, default_value_t = 8)]
+        gap: u32,
+    },
     /// Validate a declarative shots.json file and print its timeline and cut frames.
     Validate { shots: PathBuf },
     /// Render a single 3D optical photograph of a page on a device screen.
@@ -288,6 +303,9 @@ enum Commands {
         /// Screen image/video/sequence for --companion-device.
         #[arg(long)]
         companion_page: Option<PathBuf>,
+        /// Run in-memory screen-fill and legibility QC and print a JSON summary.
+        #[arg(long)]
+        qc: bool,
     },
     /// Render start and end preview frames for every shot plus a contact sheet and QC summary.
     Preview {
@@ -298,6 +316,14 @@ enum Commands {
         hdri: Option<PathBuf>,
         #[arg(long)]
         desk_tex: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliFinish::SpaceBlack)]
+        finish: CliFinish,
+        /// Optional companion device slug placed beside the primary device (e.g. iphone-18-pro).
+        #[arg(long)]
+        companion_device: Option<String>,
+        /// Screen image/video/sequence for --companion-device.
+        #[arg(long)]
+        companion_page: Option<PathBuf>,
         #[arg(short, long)]
         out: PathBuf,
         #[arg(long)]
@@ -348,6 +374,15 @@ enum Commands {
         /// Where review frames go (default: review/ next to the stage file).
         #[arg(long)]
         frames_dir: Option<PathBuf>,
+        /// Optional contact sheet PNG built directly from --at review frames in memory.
+        #[arg(long)]
+        contact_sheet: Option<PathBuf>,
+        /// Number of columns for --contact-sheet (default: 1 for 1 frame, 2 for 2-4, 3 for 5+).
+        #[arg(long)]
+        sheet_cols: Option<u32>,
+        /// Tile width in pixels for --contact-sheet.
+        #[arg(long, default_value_t = 720)]
+        sheet_tile_width: u32,
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// An audio file to mux into the MP4 (encoded as AAC, trimmed to the picture).
@@ -481,6 +516,13 @@ fn run() -> Result<(), CliError> {
             bg,
         ),
         Commands::Stitch { manifest, out } => cmd_stitch(&manifest, &out),
+        Commands::Sheet {
+            images,
+            out,
+            cols,
+            tile_width,
+            gap,
+        } => cmd_sheet(&images, &out, cols, tile_width, gap),
         Commands::Validate { shots } => cmd_validate(&shots),
         Commands::Photo {
             page,
@@ -513,6 +555,7 @@ fn run() -> Result<(), CliError> {
             unclamped,
             companion_device,
             companion_page,
+            qc,
         } => cmd_photo(&PhotoArgs {
             page,
             hdri,
@@ -539,30 +582,39 @@ fn run() -> Result<(), CliError> {
             hdri_rot,
             domain,
             theme,
-            no_chrome,
-            align_top,
-            unclamped,
+            framing: PhotoFraming {
+                include_chrome: !no_chrome,
+                align_top,
+                unclamped,
+            },
             companion_device,
             companion_page,
+            qc,
         }),
         Commands::Preview {
             shots,
             page,
             hdri,
             desk_tex,
+            finish,
+            companion_device,
+            companion_page,
             out,
             frames_dir,
             width,
             height,
-        } => cmd_preview(
-            &shots,
+        } => cmd_preview(PreviewArgs {
+            shots,
             page,
             hdri,
-            desk_tex.as_deref(),
-            &out,
-            frames_dir.as_deref(),
-            (width, height),
-        ),
+            desk_tex,
+            finish,
+            companion_device,
+            companion_page,
+            out,
+            frames_dir,
+            dims: (width, height),
+        }),
         Commands::Render {
             shots,
             page,
@@ -596,6 +648,9 @@ fn run() -> Result<(), CliError> {
             stage,
             at,
             frames_dir,
+            contact_sheet,
+            sheet_cols,
+            sheet_tile_width,
             out,
             audio,
             motion,
@@ -612,6 +667,9 @@ fn run() -> Result<(), CliError> {
             stage,
             at,
             frames_dir,
+            contact_sheet,
+            sheet_cols,
+            sheet_tile_width,
             out,
             audio,
             motion,
@@ -717,6 +775,118 @@ fn cmd_devices() {
     }
 }
 
+const DEFAULT_SHEET_GAP_PX: u32 = 8;
+
+fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+const fn default_sheet_cols(count: usize) -> u32 {
+    match count {
+        0 | 1 => 1,
+        2..=4 => 2,
+        _ => 3,
+    }
+}
+
+fn resolve_sheet_options(
+    frame_count: usize,
+    cols: Option<u32>,
+    tile_width: u32,
+    gap_px: u32,
+    cols_flag: &str,
+) -> Result<ContactSheetOptions, CliError> {
+    if cols == Some(0) {
+        return Err(CliError::Usage(format!("{cols_flag} must be at least 1")));
+    }
+    Ok(ContactSheetOptions {
+        cols: cols.unwrap_or_else(|| default_sheet_cols(frame_count)),
+        tile_width,
+        gap_px,
+    })
+}
+
+fn save_contact_sheet(
+    frames: &[RgbaImage],
+    out: &Path,
+    options: ContactSheetOptions,
+) -> Result<RgbaImage, CliError> {
+    let sheet = build_contact_sheet(frames, options)?;
+    ensure_parent_dir(out)?;
+    sheet.save(out)?;
+    Ok(sheet)
+}
+
+fn decode_images_parallel(paths: &[PathBuf]) -> Result<Vec<RgbaImage>, CliError> {
+    if paths.len() <= 1 {
+        return paths
+            .iter()
+            .map(|p| Ok(image::open(p)?.to_rgba8()))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(paths.len());
+    let chunk_size = paths.len().div_ceil(workers);
+    let results: Vec<Result<Vec<RgbaImage>, CliError>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in paths.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|p| Ok(image::open(p)?.to_rgba8()))
+                    .collect::<Result<Vec<_>, CliError>>()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().map_err(|panic| {
+                    CliError::Usage(format!("image decode thread panicked: {panic:?}"))
+                })?
+            })
+            .collect()
+    });
+    let mut frames = Vec::with_capacity(paths.len());
+    for batch in results {
+        frames.extend(batch?);
+    }
+    Ok(frames)
+}
+
+fn cmd_sheet(
+    images: &[PathBuf],
+    out: &Path,
+    cols: Option<u32>,
+    tile_width: u32,
+    gap: u32,
+) -> Result<(), CliError> {
+    if images.is_empty() {
+        return Err(CliError::Usage(
+            "pass at least one input image for studio sheet".to_owned(),
+        ));
+    }
+    let options = resolve_sheet_options(images.len(), cols, tile_width, gap, "--cols")?;
+    let t0 = Instant::now();
+    let frames = decode_images_parallel(images)?;
+    let sheet = save_contact_sheet(&frames, out, options)?;
+    println!(
+        "contact sheet {}x{} ({} images, {} cols) in {:.2}s -> {}",
+        sheet.width(),
+        sheet.height(),
+        frames.len(),
+        options.cols,
+        t0.elapsed().as_secs_f32(),
+        out.display()
+    );
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors clap Frame subcommand flags directly"
@@ -732,11 +902,7 @@ fn cmd_frame(
     bg: Option<String>,
 ) -> Result<(), CliError> {
     let spec = device.parse::<DeviceId>()?.spec();
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(out)?;
     if svg {
         let opts = FrameSvgOptions {
             padding_pt: padding,
@@ -772,11 +938,7 @@ fn cmd_frame(
 
 fn cmd_stitch(manifest: &Path, out: &Path) -> Result<(), CliError> {
     let img = stitch_slices(manifest)?;
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(out)?;
     img.save(out)?;
     println!(
         "stitched {}x{} -> {}",
@@ -822,6 +984,12 @@ fn cmd_validate(shots_path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+struct PhotoFraming {
+    include_chrome: bool,
+    align_top: bool,
+    unclamped: bool,
+}
+
 struct PhotoArgs {
     page: PathBuf,
     hdri: Option<PathBuf>,
@@ -848,11 +1016,35 @@ struct PhotoArgs {
     hdri_rot: Option<f32>,
     domain: Option<String>,
     theme: CliTheme,
-    no_chrome: bool,
-    align_top: bool,
-    unclamped: bool,
+    framing: PhotoFraming,
     companion_device: Option<String>,
     companion_page: Option<PathBuf>,
+    qc: bool,
+}
+
+struct PhotoQcSummary {
+    passed: bool,
+    screen_fill: ScreenFillReport,
+    legibility: LegibilityReport,
+    failures: Vec<String>,
+}
+
+fn evaluate_photo_qc(img: &RgbaImage, theme: ThemeMode, clamp_to_screen: bool) -> PhotoQcSummary {
+    let screen_fill = check_screen_fill(img, 0.02);
+    let legibility = check_legibility(img, theme);
+    let mut failures = Vec::new();
+    if clamp_to_screen && !screen_fill.passed {
+        failures.push(format!("screen fill: {}", screen_fill.note));
+    }
+    if !legibility.passed {
+        failures.push(format!("legibility: {}", legibility.note));
+    }
+    PhotoQcSummary {
+        passed: failures.is_empty(),
+        screen_fill,
+        legibility,
+        failures,
+    }
 }
 
 #[expect(
@@ -871,7 +1063,7 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
             vfov_deg: 36.0,
             lid_tilt_deg: args.tilt,
             page_height_pt: args.page_height_pt,
-            include_chrome: !args.no_chrome,
+            include_chrome: args.framing.include_chrome,
             domain: args.domain.clone(),
             theme,
             hdri_rot_rad: 3.65,
@@ -905,8 +1097,8 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
                 roll_deg: ParamCurve::Const(0.0),
                 easing: EasingKind::Linear,
                 rack_window: None,
-                align_top: args.align_top,
-                clamp_to_screen: !args.unclamped && args.dist_h.is_none(),
+                align_top: args.framing.align_top,
+                clamp_to_screen: !args.framing.unclamped && args.dist_h.is_none(),
                 pointer: None,
                 spotlight: None,
             }],
@@ -919,7 +1111,7 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
                 page_height_pt: args.page_height_pt,
                 domain: args.domain.clone(),
                 theme,
-                include_chrome: !args.no_chrome,
+                include_chrome: args.framing.include_chrome,
                 scroll_pt: args.scroll,
             })
         },
@@ -961,13 +1153,13 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
         if let Some(f) = args.f_number {
             shot.f_number = ParamCurve::Const(f);
         }
-        if args.unclamped {
+        if args.framing.unclamped {
             shot.clamp_to_screen = false;
         }
     }
 
     let render_chassis = args.recipe.is_some()
-        || args.unclamped
+        || args.framing.unclamped
         || args.desk_tex.is_some()
         || args.dist_h.is_some()
         || args.companion_device.is_some();
@@ -1004,12 +1196,33 @@ fn cmd_photo(args: &PhotoArgs) -> Result<(), CliError> {
     }
     let cam = tl.frame(0)?;
     let img = engine.render_image(&cam)?;
-    if let Some(parent) = args.out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(&args.out)?;
     img.save(&args.out)?;
+    let clamp_to_screen = tl.spec().shots.first().is_some_and(|s| s.clamp_to_screen);
+    if args.qc {
+        let report = evaluate_photo_qc(&img, theme, clamp_to_screen);
+        eprintln!(
+            "rendered {}x{} photo -> {} (fill: {}, legibility: {})",
+            img.width(),
+            img.height(),
+            args.out.display(),
+            report.screen_fill.note,
+            report.legibility.note
+        );
+        let summary = serde_json::json!({
+            "passed": report.passed,
+            "screen_fill": &report.screen_fill,
+            "legibility": &report.legibility,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        if !report.passed {
+            return Err(CliError::Usage(format!(
+                "photo QC failed: {}",
+                report.failures.join("; ")
+            )));
+        }
+        return Ok(());
+    }
     let leg = check_legibility(&img, theme);
     if render_chassis {
         println!(
@@ -1044,28 +1257,48 @@ struct EngineAssets<'a> {
     finish: ChassisFinish,
 }
 
+fn resolve_optional_asset_path(
+    override_path: Option<PathBuf>,
+    spec_path: Option<&str>,
+    shots_path: &Path,
+) -> Option<PathBuf> {
+    override_path.or_else(|| {
+        spec_path.map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_absolute() {
+                p
+            } else {
+                shots_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(p)
+            }
+        })
+    })
+}
+
 fn resolve_asset_path(
     override_path: Option<PathBuf>,
     spec_path: Option<&str>,
     shots_path: &Path,
     flag_name: &str,
 ) -> Result<PathBuf, CliError> {
-    if let Some(p) = override_path {
-        return Ok(p);
-    }
-    if let Some(s) = spec_path {
-        let p = PathBuf::from(s);
-        if p.is_absolute() {
-            return Ok(p);
-        }
-        return Ok(shots_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(p));
-    }
-    Err(CliError::Usage(format!(
-        "missing {flag_name}: pass --{flag_name} or set it in shots.json"
-    )))
+    resolve_optional_asset_path(override_path, spec_path, shots_path).ok_or_else(|| {
+        CliError::Usage(format!(
+            "missing {flag_name}: pass --{flag_name} or set it in shots.json"
+        ))
+    })
+}
+
+fn timeline_needs_chassis(
+    tl: &Timeline,
+    desk_tex: Option<&Path>,
+    companion_device: Option<&str>,
+) -> bool {
+    desk_tex.is_some()
+        || companion_device.is_some()
+        || tl.spec().companion.is_some()
+        || tl.spec().shots.iter().any(|s| !s.clamp_to_screen)
 }
 
 fn build_engine(
@@ -1168,108 +1401,146 @@ fn build_engine(
     Ok((engine, page_media))
 }
 
-fn cmd_preview(
-    shots_path: &Path,
-    page_override: Option<PathBuf>,
-    hdri_override: Option<PathBuf>,
-    desk_override: Option<&Path>,
-    out_sheet: &Path,
-    frames_dir: Option<&Path>,
+struct PreviewArgs {
+    shots: PathBuf,
+    page: Option<PathBuf>,
+    hdri: Option<PathBuf>,
+    desk_tex: Option<PathBuf>,
+    finish: CliFinish,
+    companion_device: Option<String>,
+    companion_page: Option<PathBuf>,
+    out: PathBuf,
+    frames_dir: Option<PathBuf>,
     dims: (u32, u32),
-) -> Result<(), CliError> {
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewSample {
+    shot_index: usize,
+    frame_index: u32,
+    label: &'static str,
+    file_name: String,
+}
+
+fn preview_samples_for_timeline(tl: &Timeline) -> Vec<PreviewSample> {
+    let mut samples = Vec::with_capacity(tl.spans().len() * 2);
+    for span in tl.spans() {
+        let shot_num = span.index + 1;
+        let start_f = span.start_frame;
+        let end_f = span.start_frame + span.frame_count.saturating_sub(1);
+        if start_f == end_f {
+            samples.push(PreviewSample {
+                shot_index: span.index,
+                frame_index: start_f,
+                label: "still",
+                file_name: format!("shot-{shot_num}.png"),
+            });
+        } else {
+            samples.push(PreviewSample {
+                shot_index: span.index,
+                frame_index: start_f,
+                label: "start",
+                file_name: format!("shot-{shot_num}-start.png"),
+            });
+            samples.push(PreviewSample {
+                shot_index: span.index,
+                frame_index: end_f,
+                label: "end",
+                file_name: format!("shot-{shot_num}-end.png"),
+            });
+        }
+    }
+    samples
+}
+
+fn cmd_preview(args: PreviewArgs) -> Result<(), CliError> {
     let t0 = Instant::now();
-    let tl = load_timeline(shots_path)?;
+    let tl = load_timeline(&args.shots)?;
     let page_path = resolve_asset_path(
-        page_override,
+        args.page,
         tl.spec().page_image.as_deref(),
-        shots_path,
+        &args.shots,
         "page",
     )?;
-    let hdri_path = hdri_override.or_else(|| {
-        tl.spec().hdri_path.as_deref().map(|s| {
-            let p = PathBuf::from(s);
-            if p.is_absolute() {
-                p
-            } else {
-                shots_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(p)
-            }
-        })
-    });
+    let hdri_path =
+        resolve_optional_asset_path(args.hdri, tl.spec().hdri_path.as_deref(), &args.shots);
 
-    let render_chassis =
-        desk_override.is_some() || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
+    let render_chassis = timeline_needs_chassis(
+        &tl,
+        args.desk_tex.as_deref(),
+        args.companion_device.as_deref(),
+    );
     let (mut engine, page_media) = build_engine(
         &tl,
         &EngineAssets {
             page_path: &page_path,
             hdri_path: hdri_path.as_deref(),
-            desk_path: desk_override,
-            dims,
+            desk_path: args.desk_tex.as_deref(),
+            dims: args.dims,
             render_chassis,
-            finish: ChassisFinish::SpaceBlack,
+            finish: args.finish.into(),
         },
     )?;
-    if let Some(dir) = &frames_dir {
+    attach_companion_for_timeline(
+        &mut engine,
+        &tl,
+        &args.shots,
+        &page_path,
+        args.companion_device.as_deref(),
+        args.companion_page.as_deref(),
+    )?;
+    if let Some(dir) = &args.frames_dir {
         fs::create_dir_all(dir)?;
     }
 
-    let mut preview_frames: Vec<RgbaImage> = Vec::with_capacity(tl.spans().len() * 2);
+    let samples = preview_samples_for_timeline(&tl);
+    let mut preview_frames: Vec<RgbaImage> = Vec::with_capacity(samples.len());
     let mut fill_failures = 0_usize;
     let fps = tl.spec().fps as f32;
 
-    for span in tl.spans() {
-        let start_f = span.start_frame;
-        let end_f = span.start_frame + span.frame_count - 1;
-        for (label, fi) in [("start", start_f), ("end", end_f)] {
-            if let Some(media) = &page_media {
-                let frame_img = media.frame_at(fi as f32 / fps)?;
-                engine.update_page_image(&frame_img)?;
-            }
-            let cam = tl.frame_at_size(fi, dims)?;
-            let img = engine.render_image(&cam)?;
-            let fill = check_screen_fill(&img, 0.02);
-            let leg = check_legibility(&img, tl.spec().theme);
-            if !fill.passed && tl.spec().shots[span.index].clamp_to_screen {
-                fill_failures += 1;
-            }
-            if let Some(dir) = &frames_dir {
-                img.save(dir.join(format!("shot-{}-{label}.png", span.index + 1)))?;
-            }
-            eprintln!(
-                "shot {} ({label:>5}, f={fi:<3}): dist={:.3}m focus={:.3}m fill={} contrast={}",
-                span.index + 1,
-                cam.dist_m,
-                cam.focus_dist_m,
-                if fill.passed { "ok" } else { "LEAK" },
-                leg.contrast_span
-            );
-            preview_frames.push(img);
+    for sample in &samples {
+        if let Some(media) = &page_media {
+            let frame_img = media.frame_at(sample.frame_index as f32 / fps)?;
+            engine.update_page_image(&frame_img)?;
         }
+        let cam = tl.frame_at_size(sample.frame_index, args.dims)?;
+        let img = engine.render_image(&cam)?;
+        let fill = check_screen_fill(&img, 0.02);
+        let leg = check_legibility(&img, tl.spec().theme);
+        if !fill.passed && tl.spec().shots[sample.shot_index].clamp_to_screen {
+            fill_failures += 1;
+        }
+        if let Some(dir) = &args.frames_dir {
+            img.save(dir.join(&sample.file_name))?;
+        }
+        eprintln!(
+            "shot {} ({:>5}, f={:<3}): dist={:.3}m focus={:.3}m fill={} contrast={}",
+            sample.shot_index + 1,
+            sample.label,
+            sample.frame_index,
+            cam.dist_m,
+            cam.focus_dist_m,
+            if fill.passed { "ok" } else { "LEAK" },
+            leg.contrast_span
+        );
+        preview_frames.push(img);
     }
 
-    let sheet = build_contact_sheet(
+    save_contact_sheet(
         &preview_frames,
+        &args.out,
         ContactSheetOptions {
-            cols: 2,
+            cols: (preview_frames.len() as u32).clamp(1, 2),
             tile_width: 720,
             gap_px: 4,
         },
     )?;
-    if let Some(parent) = out_sheet.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    sheet.save(out_sheet)?;
     println!(
         "preview ready in {:.2}s ({} frames, {} screen-fill warnings) -> {}",
         t0.elapsed().as_secs_f32(),
         preview_frames.len(),
         fill_failures,
-        out_sheet.display()
+        args.out.display()
     );
     Ok(())
 }
@@ -1318,25 +1589,12 @@ fn attach_companion_for_timeline(
         (None, Some(c)) => c.device.spec(),
         (None, None) => return Ok(()),
     };
-    let page_path = cli_page.map_or_else(
-        || {
-            spec_comp.and_then(|c| c.page_image.as_deref()).map_or_else(
-                || default_page.to_path_buf(),
-                |s| {
-                    let p = PathBuf::from(s);
-                    if p.is_absolute() {
-                        p
-                    } else {
-                        shots_path
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(p)
-                    }
-                },
-            )
-        },
-        Path::to_path_buf,
-    );
+    let page_path = resolve_optional_asset_path(
+        cli_page.map(Path::to_path_buf),
+        spec_comp.and_then(|c| c.page_image.as_deref()),
+        shots_path,
+    )
+    .unwrap_or_else(|| default_page.to_path_buf());
     let page_image = load_still_or_frame(&page_path, 0.0, tl.spec().fps as f32)?;
     engine.set_companion(&CompanionConfig {
         device,
@@ -1414,25 +1672,15 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         &args.shots,
         "page",
     )?;
-    let hdri_path = args.hdri.or_else(|| {
-        tl.spec().hdri_path.as_deref().map(|s| {
-            let p = PathBuf::from(s);
-            if p.is_absolute() {
-                p
-            } else {
-                args.shots
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(p)
-            }
-        })
-    });
+    let hdri_path =
+        resolve_optional_asset_path(args.hdri, tl.spec().hdri_path.as_deref(), &args.shots);
 
     let dims = (tl.spec().width, tl.spec().height);
-    let render_chassis = args.desk_tex.is_some()
-        || args.companion_device.is_some()
-        || tl.spec().companion.is_some()
-        || tl.spec().shots.iter().any(|s| !s.clamp_to_screen);
+    let render_chassis = timeline_needs_chassis(
+        &tl,
+        args.desk_tex.as_deref(),
+        args.companion_device.as_deref(),
+    );
     let total = tl.total_frames();
 
     let fps = tl.spec().fps as f32;
@@ -1652,11 +1900,7 @@ fn spawn_ffmpeg(
     yuv_input: bool,
     audio: Option<&Path>,
 ) -> Result<std::process::Child, CliError> {
-    if let Some(parent) = mp4_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(mp4_path)?;
     let size_arg = format!("{}x{}", dims.0, dims.1);
     let fps_arg = fps.to_string();
     let crf_arg = encode.crf.to_string();
@@ -1819,6 +2063,9 @@ struct StageArgs {
     stage: PathBuf,
     at: Vec<f32>,
     frames_dir: Option<PathBuf>,
+    contact_sheet: Option<PathBuf>,
+    sheet_cols: Option<u32>,
+    sheet_tile_width: u32,
     out: Option<PathBuf>,
     audio: Option<PathBuf>,
     motion: Option<PathBuf>,
@@ -1829,12 +2076,27 @@ struct StageArgs {
     encode: Encode,
 }
 
-fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
+fn validate_stage_args(args: &StageArgs) -> Result<(), CliError> {
+    if args.contact_sheet.is_some() && args.at.is_empty() {
+        return Err(CliError::Usage(
+            "--contact-sheet requires --at <t,...>".to_owned(),
+        ));
+    }
+    if args.sheet_cols == Some(0) {
+        return Err(CliError::Usage(
+            "--sheet-cols must be at least 1".to_owned(),
+        ));
+    }
     if args.at.is_empty() && args.out.is_none() {
         return Err(CliError::Usage(
             "pass --at <t,...> for review frames or --out <film.mp4>".to_owned(),
         ));
     }
+    Ok(())
+}
+
+fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
+    validate_stage_args(args)?;
     let t0 = Instant::now();
     let mut stage = Stage::load(&args.stage)?;
     append_cli_overlay(&mut stage, args.overlay.as_deref())?;
@@ -1890,14 +2152,18 @@ fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
             .frames_dir
             .clone()
             .unwrap_or_else(|| base.join("review"));
-        render_stage_review_frames(
+        let frames = render_stage_review_frames(
             &stage,
             &assets,
             &mut engine,
             &args.at,
             &dir,
             preloaded_motion.as_ref(),
+            args.contact_sheet.is_some(),
         )?;
+        if let Some(sheet_path) = &args.contact_sheet {
+            write_stage_contact_sheet(&frames, sheet_path, args.sheet_cols, args.sheet_tile_width)?;
+        }
     }
 
     if let Some((path, mut ff)) = mp4 {
@@ -1951,6 +2217,31 @@ fn append_cli_overlay(stage: &mut Stage, overlay: Option<&Path>) -> Result<(), C
     Ok(())
 }
 
+fn write_stage_contact_sheet(
+    frames: &[RgbaImage],
+    sheet_path: &Path,
+    sheet_cols: Option<u32>,
+    sheet_tile_width: u32,
+) -> Result<(), CliError> {
+    let sheet_opts = resolve_sheet_options(
+        frames.len(),
+        sheet_cols,
+        sheet_tile_width,
+        DEFAULT_SHEET_GAP_PX,
+        "--sheet-cols",
+    )?;
+    let sheet = save_contact_sheet(frames, sheet_path, sheet_opts)?;
+    println!(
+        "contact sheet {}x{} ({} frames, {} cols) -> {}",
+        sheet.width(),
+        sheet.height(),
+        frames.len(),
+        sheet_opts.cols,
+        sheet_path.display()
+    );
+    Ok(())
+}
+
 fn render_stage_review_frames(
     stage: &Stage,
     assets: &Assets,
@@ -1958,8 +2249,14 @@ fn render_stage_review_frames(
     times: &[f32],
     dir: &Path,
     motion: Option<&MotionTrack>,
-) -> Result<(), CliError> {
+    collect_frames: bool,
+) -> Result<Vec<RgbaImage>, CliError> {
     fs::create_dir_all(dir)?;
+    let mut collected = if collect_frames {
+        Vec::with_capacity(times.len())
+    } else {
+        Vec::new()
+    };
     for &t in times {
         if assets.has_dynamic_media() {
             for (img_idx, img) in assets.sample_dynamic_at(t)? {
@@ -1972,8 +2269,11 @@ fn render_stage_review_frames(
         let path = dir.join(format!("t{t}.png"));
         img.save(&path)?;
         println!("{}", path.display());
+        if collect_frames {
+            collected.push(img);
+        }
     }
-    Ok(())
+    Ok(collected)
 }
 
 fn load_motion_track(path: Option<&Path>, stage: &Stage) -> Result<Option<MotionTrack>, CliError> {
@@ -2075,11 +2375,7 @@ fn render_stage_mp4(
 }
 
 fn transcode_web_mp4(mp4_path: &Path, web_path: &Path) -> Result<(), CliError> {
-    if let Some(parent) = web_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(web_path)?;
     let web_status = Command::new("ffmpeg")
         .args([
             "-y",
@@ -2482,4 +2778,376 @@ fn cmd_qc(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use understudy_build_optics::CompanionSpec;
+
+    fn make_shot(name: &str, duration_sec: f32, clamp_to_screen: bool) -> ShotSpec {
+        ShotSpec {
+            name: name.to_owned(),
+            move_label: "Still".to_owned(),
+            duration_sec,
+            aim_u: ParamCurve::Const(0.0),
+            aim_v: ParamCurve::Const(0.0),
+            focus_u: ParamCurve::Const(0.0),
+            focus_v: ParamCurve::Const(0.0),
+            yaw_deg: ParamCurve::Const(0.0),
+            pitch_deg: None,
+            dist_scale: ParamCurve::Const(0.96),
+            dist_in_screen_heights: None,
+            f_number: ParamCurve::Const(2.8),
+            scroll_pt: ParamCurve::Const(0.0),
+            roll_deg: ParamCurve::Const(0.0),
+            easing: EasingKind::Linear,
+            rack_window: None,
+            align_top: false,
+            clamp_to_screen,
+            pointer: None,
+            spotlight: None,
+        }
+    }
+
+    fn make_timeline(shots: Vec<ShotSpec>, companion: Option<CompanionSpec>) -> Timeline {
+        Timeline::build(ShotList {
+            device: DeviceId::MacbookPro14,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            vfov_deg: 36.0,
+            lid_tilt_deg: None,
+            page_height_pt: 2578.0,
+            include_chrome: true,
+            domain: None,
+            theme: ThemeMode::Dark,
+            hdri_rot_rad: 3.65,
+            hdri_exposure: 0.68,
+            glare: 0.09,
+            screen_brightness: 0.94,
+            handheld: HandheldSpec::default(),
+            page_image: None,
+            page_fps: None,
+            page_loop: false,
+            page_start_sec: 0.0,
+            hdri_path: None,
+            companion,
+            shots,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn sheet_cli_parses_defaults_and_overrides() {
+        let parsed =
+            Cli::try_parse_from(["studio", "sheet", "a.png", "b.png", "-o", "out.png"]).unwrap();
+        let Commands::Sheet {
+            images,
+            out,
+            cols,
+            tile_width,
+            gap,
+        } = parsed.command
+        else {
+            panic!("expected Sheet command");
+        };
+        assert_eq!(images, vec![PathBuf::from("a.png"), PathBuf::from("b.png")]);
+        assert_eq!(out, PathBuf::from("out.png"));
+        assert_eq!(cols, None);
+        assert_eq!(tile_width, 720);
+        assert_eq!(gap, 8);
+
+        let custom = Cli::try_parse_from([
+            "studio",
+            "sheet",
+            "a.png",
+            "-o",
+            "out.png",
+            "--cols",
+            "4",
+            "--tile-width",
+            "480",
+            "--gap",
+            "12",
+        ])
+        .unwrap();
+        let Commands::Sheet {
+            cols: custom_cols,
+            tile_width: custom_tile_width,
+            gap: custom_gap,
+            ..
+        } = custom.command
+        else {
+            panic!("expected Sheet command");
+        };
+        assert_eq!(custom_cols, Some(4));
+        assert_eq!(custom_tile_width, 480);
+        assert_eq!(custom_gap, 12);
+    }
+
+    #[test]
+    fn default_sheet_cols_and_validation() {
+        assert_eq!(default_sheet_cols(1), 1);
+        assert_eq!(default_sheet_cols(2), 2);
+        assert_eq!(default_sheet_cols(4), 2);
+        assert_eq!(default_sheet_cols(5), 3);
+        assert_eq!(default_sheet_cols(9), 3);
+
+        let err = resolve_sheet_options(3, Some(0), 720, 8, "--cols").unwrap_err();
+        assert!(matches!(err, CliError::Usage(_)));
+    }
+
+    #[test]
+    fn sheet_command_tiles_mixed_aspect_images_in_parallel() {
+        let dir = std::env::temp_dir().join(format!(
+            "studio-sheet-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let p1 = dir.join("wide.png");
+        let p2 = dir.join("tall.png");
+        let p3 = dir.join("wide2.png");
+        let out = dir.join("nested/sheet.png");
+
+        RgbaImage::from_pixel(160, 90, image::Rgba([40, 80, 120, 255]))
+            .save(&p1)
+            .unwrap();
+        RgbaImage::from_pixel(90, 180, image::Rgba([220, 90, 50, 255]))
+            .save(&p2)
+            .unwrap();
+        RgbaImage::from_pixel(160, 90, image::Rgba([70, 160, 90, 255]))
+            .save(&p3)
+            .unwrap();
+
+        cmd_sheet(&[p1, p2, p3], &out, None, 160, 8).unwrap();
+
+        let sheet = image::open(&out).unwrap().to_rgba8();
+        // 3 images -> default 2 cols, 2 rows: (2*160 + 8) x (2*90 + 8) = 328 x 188.
+        assert_eq!(sheet.dimensions(), (328, 188));
+        assert_eq!(*sheet.get_pixel(0, 0), image::Rgba([40, 80, 120, 255]));
+        // Portrait tile in col 1 (x = 168) is pillarboxed with #0a0a0c on its left/right edges.
+        assert_eq!(*sheet.get_pixel(168, 45), image::Rgba([10, 10, 12, 255]));
+        assert_eq!(
+            *sheet.get_pixel(168 + 80, 45),
+            image::Rgba([220, 90, 50, 255])
+        );
+        assert_eq!(*sheet.get_pixel(0, 98), image::Rgba([70, 160, 90, 255]));
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn stage_cli_parses_contact_sheet_and_rejects_without_at() {
+        let parsed = Cli::try_parse_from([
+            "studio",
+            "stage",
+            "scene.json",
+            "--at",
+            "0,1.5",
+            "--contact-sheet",
+            "sheet.png",
+            "--sheet-cols",
+            "2",
+            "--sheet-tile-width",
+            "640",
+        ])
+        .unwrap();
+        let Commands::Stage {
+            at,
+            contact_sheet,
+            sheet_cols,
+            sheet_tile_width,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected Stage command");
+        };
+        assert_eq!(at, vec![0.0, 1.5]);
+        assert_eq!(contact_sheet, Some(PathBuf::from("sheet.png")));
+        assert_eq!(sheet_cols, Some(2));
+        assert_eq!(sheet_tile_width, 640);
+
+        let no_at = StageArgs {
+            stage: PathBuf::from("scene.json"),
+            at: Vec::new(),
+            frames_dir: None,
+            contact_sheet: Some(PathBuf::from("sheet.png")),
+            sheet_cols: None,
+            sheet_tile_width: 720,
+            out: Some(PathBuf::from("film.mp4")),
+            audio: None,
+            motion: None,
+            overlay: None,
+            scale: 1.0,
+            svg_scale: 2.0,
+            finish: Finish {
+                grain_strength: 0.01,
+                halation: 0.0,
+                vignette: 0.05,
+                tone: Tone::Neutral,
+            },
+            encode: Encode {
+                encoder: CliEncoder::X264,
+                preset: CliPreset::Slow,
+                crf: 14,
+            },
+        };
+        let err = validate_stage_args(&no_at).unwrap_err();
+        assert!(matches!(err, CliError::Usage(msg) if msg.contains("--at")));
+    }
+
+    #[test]
+    fn preview_cli_parses_finish_and_companion_flags() {
+        let defaults =
+            Cli::try_parse_from(["studio", "preview", "shots.json", "-o", "sheet.png"]).unwrap();
+        let Commands::Preview {
+            finish,
+            companion_device,
+            companion_page,
+            ..
+        } = defaults.command
+        else {
+            panic!("expected Preview command");
+        };
+        assert_eq!(finish, CliFinish::SpaceBlack);
+        assert_eq!(companion_device, None);
+        assert_eq!(companion_page, None);
+
+        let custom = Cli::try_parse_from([
+            "studio",
+            "preview",
+            "shots.json",
+            "-o",
+            "sheet.png",
+            "--finish",
+            "silver",
+            "--companion-device",
+            "iphone-18-pro",
+            "--companion-page",
+            "mobile.png",
+        ])
+        .unwrap();
+        let Commands::Preview {
+            finish: custom_finish,
+            companion_device: custom_comp_dev,
+            companion_page: custom_comp_page,
+            ..
+        } = custom.command
+        else {
+            panic!("expected Preview command");
+        };
+        assert_eq!(custom_finish, CliFinish::Silver);
+        assert_eq!(custom_comp_dev.as_deref(), Some("iphone-18-pro"));
+        assert_eq!(custom_comp_page, Some(PathBuf::from("mobile.png")));
+    }
+
+    #[test]
+    fn preview_samples_deduplicates_single_frame_shots() {
+        let tl = make_timeline(
+            vec![
+                make_shot("still-1", 1.0 / 30.0, true),
+                make_shot("move-2", 1.0, true),
+                make_shot("still-3", 0.01, false),
+            ],
+            None,
+        );
+        let samples = preview_samples_for_timeline(&tl);
+        assert_eq!(
+            samples,
+            vec![
+                PreviewSample {
+                    shot_index: 0,
+                    frame_index: 0,
+                    label: "still",
+                    file_name: "shot-1.png".to_owned(),
+                },
+                PreviewSample {
+                    shot_index: 1,
+                    frame_index: 1,
+                    label: "start",
+                    file_name: "shot-2-start.png".to_owned(),
+                },
+                PreviewSample {
+                    shot_index: 1,
+                    frame_index: 30,
+                    label: "end",
+                    file_name: "shot-2-end.png".to_owned(),
+                },
+                PreviewSample {
+                    shot_index: 2,
+                    frame_index: 31,
+                    label: "still",
+                    file_name: "shot-3.png".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn timeline_chassis_detection_honors_companion_sources() {
+        let clamped = make_timeline(vec![make_shot("s1", 1.0, true)], None);
+        assert!(!timeline_needs_chassis(&clamped, None, None));
+        assert!(timeline_needs_chassis(
+            &clamped,
+            None,
+            Some("iphone-18-pro")
+        ));
+
+        let with_spec_companion = make_timeline(
+            vec![make_shot("s1", 1.0, true)],
+            Some(CompanionSpec {
+                device: DeviceId::Iphone18Pro,
+                page_image: None,
+                offset_m: None,
+                yaw_deg: -16.0,
+                tilt_deg: 8.0,
+            }),
+        );
+        assert!(timeline_needs_chassis(&with_spec_companion, None, None));
+    }
+
+    #[test]
+    fn photo_cli_qc_flag_and_evaluation() {
+        let parsed = Cli::try_parse_from([
+            "studio", "photo", "--page", "p.png", "-o", "out.png", "--qc",
+        ])
+        .unwrap();
+        let Commands::Photo { qc, .. } = parsed.command else {
+            panic!("expected Photo command");
+        };
+        assert!(qc);
+
+        // High-contrast dark frame with clean borders passes both clamped and unclamped QC.
+        let mut clean = RgbaImage::from_pixel(200, 120, image::Rgba([22, 22, 24, 255]));
+        for y in 40..60 {
+            for x in 40..160 {
+                clean.put_pixel(x, y, image::Rgba([230, 230, 230, 255]));
+            }
+        }
+        assert!(evaluate_photo_qc(&clean, ThemeMode::Dark, true).passed);
+        assert!(evaluate_photo_qc(&clean, ThemeMode::Dark, false).passed);
+
+        // Bright corner leak fails when clamped, passes when unclamped.
+        let mut leaked = clean;
+        for y in 0..10 {
+            for x in 0..12 {
+                leaked.put_pixel(x, y, image::Rgba([235, 230, 225, 255]));
+            }
+        }
+        let clamped_res = evaluate_photo_qc(&leaked, ThemeMode::Dark, true);
+        assert!(!clamped_res.screen_fill.passed);
+        assert!(clamped_res.legibility.passed);
+        assert!(!clamped_res.passed);
+        assert!(evaluate_photo_qc(&leaked, ThemeMode::Dark, false).passed);
+
+        // Flat low-contrast frame fails legibility regardless of clamping.
+        let flat = RgbaImage::from_pixel(200, 120, image::Rgba([30, 30, 30, 255]));
+        assert!(!evaluate_photo_qc(&flat, ThemeMode::Dark, false).passed);
+    }
 }

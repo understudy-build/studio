@@ -200,7 +200,41 @@ impl Default for ContactSheetOptions {
     }
 }
 
+const CONTACT_SHEET_BG: image::Rgba<u8> = image::Rgba([10, 10, 12, 255]);
+
+/// Computes `(dx, dy, fit_w, fit_h)` to place `src` inside `cell` (`tile_w x tile_h`) with
+/// aspect-ratio-preserving `contain` centering. Frames matching `first`'s exact aspect ratio fill
+/// the cell so uniform-aspect contact sheets stay pixel-identical.
+fn fit_tile_rect(src: (u32, u32), first: (u32, u32), cell: (u32, u32)) -> (u32, u32, u32, u32) {
+    let (src_w, src_h) = src;
+    let (first_w, first_h) = first;
+    let (tile_w, tile_h) = cell;
+
+    if u64::from(src_w) * u64::from(first_h) == u64::from(src_h) * u64::from(first_w) {
+        return (0, 0, tile_w, tile_h);
+    }
+
+    let (fit_w, fit_h) =
+        if u64::from(src_w) * u64::from(tile_h) >= u64::from(tile_w) * u64::from(src_h) {
+            let h = ((f64::from(src_h) / f64::from(src_w)) * f64::from(tile_w))
+                .round()
+                .clamp(1.0, f64::from(tile_h)) as u32;
+            (tile_w, h)
+        } else {
+            let w = ((f64::from(src_w) / f64::from(src_h)) * f64::from(tile_h))
+                .round()
+                .clamp(1.0, f64::from(tile_w)) as u32;
+            (w, tile_h)
+        };
+    let dx = (tile_w - fit_w) / 2;
+    let dy = (tile_h - fit_h) / 2;
+    (dx, dy, fit_w, fit_h)
+}
+
 /// Tiles frames into a single contact-sheet PNG for visual inspection.
+///
+/// Cell dimensions derive from `frames[0]`'s aspect ratio; frames with different aspect ratios are
+/// scaled with `contain` and centered on the `#0a0a0c` canvas without stretching.
 ///
 /// # Errors
 ///
@@ -224,16 +258,26 @@ pub fn build_contact_sheet(
 
     let out_w = cols * tile_w + gap * cols.saturating_sub(1);
     let out_h = rows * tile_h + gap * rows.saturating_sub(1);
-    let mut sheet = RgbaImage::from_pixel(out_w, out_h, image::Rgba([10, 10, 12, 255]));
+    let mut sheet = RgbaImage::from_pixel(out_w, out_h, CONTACT_SHEET_BG);
+    let first_dims = first.dimensions();
 
     for (i, frame) in frames.iter().enumerate() {
+        if frame.width() == 0 || frame.height() == 0 {
+            continue;
+        }
         let col = i as u32 % cols;
         let row = i as u32 / cols;
         let x = col * (tile_w + gap);
         let y = row * (tile_h + gap);
-        let resized =
-            image::imageops::resize(frame, tile_w, tile_h, image::imageops::FilterType::Triangle);
-        sheet.copy_from(&resized, x, y)?;
+        let (dx, dy, fit_w, fit_h) =
+            fit_tile_rect(frame.dimensions(), first_dims, (tile_w, tile_h));
+        if frame.dimensions() == (fit_w, fit_h) {
+            sheet.copy_from(frame, x + dx, y + dy)?;
+        } else {
+            let resized =
+                image::imageops::resize(frame, fit_w, fit_h, image::imageops::FilterType::Triangle);
+            sheet.copy_from(&resized, x + dx, y + dy)?;
+        }
     }
 
     Ok(sheet)
@@ -596,7 +640,7 @@ mod tests {
     fn contact_sheet_tiles_frames_with_expected_geometry() {
         let f1 = RgbaImage::from_pixel(160, 90, image::Rgba([40, 40, 40, 255]));
         let f2 = RgbaImage::from_pixel(160, 90, image::Rgba([80, 80, 80, 255]));
-        let f3 = RgbaImage::from_pixel(160, 90, image::Rgba([120, 120, 120, 255]));
+        let f3 = RgbaImage::from_pixel(320, 180, image::Rgba([120, 120, 120, 255]));
         let sheet = build_contact_sheet(
             &[f1, f2, f3],
             ContactSheetOptions {
@@ -607,5 +651,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sheet.dimensions(), (324, 184));
+        // Same-aspect frames fill their cells edge-to-edge without pillar/letterboxing.
+        assert_eq!(*sheet.get_pixel(0, 0), image::Rgba([40, 40, 40, 255]));
+        assert_eq!(*sheet.get_pixel(159, 89), image::Rgba([40, 40, 40, 255]));
+        assert_eq!(*sheet.get_pixel(164, 0), image::Rgba([80, 80, 80, 255]));
+        assert_eq!(*sheet.get_pixel(0, 94), image::Rgba([120, 120, 120, 255]));
+        assert_eq!(
+            *sheet.get_pixel(159, 183),
+            image::Rgba([120, 120, 120, 255])
+        );
+    }
+
+    #[test]
+    fn contact_sheet_pillarboxes_portrait_frame_in_landscape_cell() {
+        let landscape = RgbaImage::from_pixel(160, 90, image::Rgba([50, 60, 70, 255]));
+        let portrait = RgbaImage::from_pixel(90, 180, image::Rgba([200, 100, 40, 255]));
+        let sheet = build_contact_sheet(
+            &[landscape, portrait],
+            ContactSheetOptions {
+                cols: 2,
+                tile_width: 160,
+                gap_px: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(sheet.dimensions(), (324, 90));
+        // Portrait 1:2 inside 160x90 cell fits to 45x90 at dx = (160 - 45) / 2 = 57.
+        let cell_x = 164;
+        assert_eq!(*sheet.get_pixel(cell_x, 45), CONTACT_SHEET_BG);
+        assert_eq!(*sheet.get_pixel(cell_x + 56, 45), CONTACT_SHEET_BG);
+        assert_eq!(
+            *sheet.get_pixel(cell_x + 57, 45),
+            image::Rgba([200, 100, 40, 255])
+        );
+        assert_eq!(
+            *sheet.get_pixel(cell_x + 57 + 44, 0),
+            image::Rgba([200, 100, 40, 255])
+        );
+        assert_eq!(
+            *sheet.get_pixel(cell_x + 57 + 44, 89),
+            image::Rgba([200, 100, 40, 255])
+        );
+        assert_eq!(*sheet.get_pixel(cell_x + 57 + 45, 45), CONTACT_SHEET_BG);
+        assert_eq!(*sheet.get_pixel(cell_x + 159, 45), CONTACT_SHEET_BG);
+    }
+
+    #[test]
+    fn contact_sheet_letterboxes_wide_frame_in_square_cell() {
+        let square = RgbaImage::from_pixel(100, 100, image::Rgba([40, 80, 120, 255]));
+        let wide = RgbaImage::from_pixel(200, 100, image::Rgba([210, 180, 50, 255]));
+        let sheet = build_contact_sheet(
+            &[square, wide],
+            ContactSheetOptions {
+                cols: 2,
+                tile_width: 100,
+                gap_px: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(sheet.dimensions(), (204, 100));
+        // Wide 2:1 inside 100x100 cell fits to 100x50 at dy = (100 - 50) / 2 = 25.
+        let cell_x = 104;
+        assert_eq!(*sheet.get_pixel(cell_x + 50, 0), CONTACT_SHEET_BG);
+        assert_eq!(*sheet.get_pixel(cell_x + 50, 24), CONTACT_SHEET_BG);
+        assert_eq!(
+            *sheet.get_pixel(cell_x, 25),
+            image::Rgba([210, 180, 50, 255])
+        );
+        assert_eq!(
+            *sheet.get_pixel(cell_x + 99, 74),
+            image::Rgba([210, 180, 50, 255])
+        );
+        assert_eq!(*sheet.get_pixel(cell_x + 50, 75), CONTACT_SHEET_BG);
+        assert_eq!(*sheet.get_pixel(cell_x + 50, 99), CONTACT_SHEET_BG);
     }
 }
