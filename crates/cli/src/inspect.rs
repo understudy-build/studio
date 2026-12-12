@@ -94,7 +94,7 @@ fn shots(tl: &Timeline, base: &Path) -> Value {
         );
     }
     json!({
-        "kind": "shots", "width": spec.width, "height": spec.height, "fps": spec.fps,
+        "version": 1, "kind": "shots", "width": spec.width, "height": spec.height, "fps": spec.fps,
         "duration_sec": tl.duration_sec(), "frames": tl.total_frames(), "device": tl.device().id.slug(),
         "cuts": tl.cut_frames(), "shots": tl.spans(), "assets": sources.paths,
         "media": sources.media, "warnings": sources.warnings,
@@ -207,7 +207,7 @@ fn stage_report(stage: &Stage, base: &Path) -> Value {
     }
     let surfaces: Vec<_> = stage.surfaces.iter().map(|s| &s.name).collect();
     json!({
-        "kind": "stage", "width": stage.width, "height": stage.height, "fps": fps,
+        "version": 1, "kind": "stage", "cuts": stage.cuts, "width": stage.width, "height": stage.height, "fps": fps,
         "duration_sec": f64::from(stage.total_frames()) / f64::from(fps), "frames": stage.total_frames(),
         "surfaces": surfaces, "audio": audio, "assets": sources.paths, "media": sources.media,
         "fonts": stage.fonts, "font_families": families, "warnings": sources.warnings,
@@ -217,6 +217,9 @@ fn stage_report(stage: &Stage, base: &Path) -> Value {
 pub(super) fn inspect(path: &Path, json: bool) -> Result<(), CliError> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+    if data.get("scenes").is_some() {
+        return crate::project::run(&json!({"action":"inspect","path":path,"json":json}));
+    }
     let report = match (data.get("shots"), data.get("surfaces")) {
         (Some(_), None) => shots(&Timeline::build(serde_json::from_value(data)?)?, base),
         (None, Some(_)) => {

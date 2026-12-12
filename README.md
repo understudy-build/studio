@@ -1,6 +1,6 @@
 # studio
 
-Offline GPU renderer, optical compositor, and hardware-encoding backend that turns captured UI screenshots, live browser recordings, and code-mode motion streams into 3D optical software films, studio photographs, and deterministic 2D hardware frames.
+Direct and render films locally from TypeScript or JSON. Give an agent a scene and a cue to edit, inspect the projected frame and its sound, then render the cut. Studio also makes optical photographs and 2D hardware frames.
 
 ## Install
 
@@ -13,6 +13,30 @@ cargo build --release --bin studio
 ```
 
 The compiled binary is `./target/release/studio`. Run `cargo install --path crates/cli` to place `studio` on your `PATH`.
+
+## Direct a film
+
+Film projects use Node.js 24+ with no npm dependencies. Put FFmpeg with libx264, AAC and FFV1, plus ffprobe, on your path. Studio executes the module when you pass a script, including during inspection. Use scripts you trust.
+
+```sh
+studio doctor --json
+studio init film
+cd film
+studio inspect technical.ts --json
+studio review technical.ts --strict -o review.png
+studio explain technical.ts --mark press --json
+studio diff technical.ts --retime send.press=3.5 -o change.png
+studio export technical.ts --retime send.press=3.5 --strict -o send.mp4
+```
+
+The timing edit moves the press, approach, sound and receipt together. It applies to that command. Keep the edit in the script or freeze it with `studio pack technical.ts --retime send.press=3.5 -o later`. Preview a different layout with `studio draft kinetic.ts --aspect portrait -o type.mp4` or render the product turntable with `studio export dial.ts --strict -o gain.mp4`.
+
+Read [the agent workflow](docs/films.md) for revisions, exports, MCP and portable projects. Run `studio skill` for the short guide and `studio capabilities --json` for the installed command list.
+
+- [Direct scenes and compose shots](docs/director.md) with subjects, camera moves, marks, responsive layouts and captions.
+- [Import captures or footage](docs/ingest.md) with optional browser regions in CSS pixels.
+- [Review a cut and investigate a frame](docs/vision.md) using projected geometry and event diagnostics.
+- [Edit footage and mix sound](docs/media.md) with a narrated eclipse and a short coastal film. Run `sh examples/stories.sh` from the repository root to generate both.
 
 ## Start with a working stage
 
@@ -42,7 +66,7 @@ Both `stage` and `render` accept `--frame N -o still.png` or the half-open range
 
 ### Author motion in TypeScript
 
-The optional [authoring helpers](author/studio.ts) build ordinary stage JSON. Run the scripts from the generated project with Node 24. They need no npm packages. Studio does not execute scripts.
+The optional [authoring helpers](author/studio.ts) build ordinary stage JSON. Run the scripts from the generated project with Node 24. These two scripts write JSON to stdout. Pass the JSON to the native stage renderer.
 
 ```bash
 node showcase.ts > showcase.json

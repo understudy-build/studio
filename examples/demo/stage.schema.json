@@ -8,6 +8,7 @@
     "height": {"type":"integer","minimum":64,"default":1080},
     "fps": {"type":"integer","minimum":1,"maximum":240,"default":24},
     "duration_sec": {"$ref":"#/definitions/positive"},
+    "cuts": {"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1}},
     "background": {"$ref":"#/definitions/color"},
     "camera": {
       "type":"object","required":["target","distance","elevation_deg"],
@@ -55,7 +56,7 @@
         "x":{"$ref":"#/definitions/track"},"y":{"$ref":"#/definitions/track"},
         "opacity":{"$ref":"#/definitions/track"},
         "text":{"type":"string"},"src":{"type":"string"},
-        "clicks":{"type":"array","items":{"type":"object","required":["at"],"properties":{"at":{"type":"number"}}}}
+        "clicks":{"type":"array","items":{"type":"object","required":["at"],"properties":{"at":{"type":"number"},"target":{"type":"string","minLength":1}}}}
       }
     }}
   },

@@ -6,7 +6,7 @@ use clap::Args;
 
 use crate::CliError;
 
-#[derive(Args, Default)]
+#[derive(Args, Default, serde::Serialize)]
 pub(super) struct Selection {
     /// Save a single zero-based frame as a PNG.
     #[arg(long, conflicts_with_all = ["from", "to"])]

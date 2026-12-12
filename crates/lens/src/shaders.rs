@@ -1615,7 +1615,7 @@ fn fs_main(in: VsOut) -> Out {
   let in_detail = quad.detail.z > quad.detail.x
     && all(in.uv >= quad.detail.xy) && all(in.uv <= quad.detail.zw);
   texel = select(texel, detail, in_detail);
-  var col = select(quad.color.rgb, mix(quad.color.rgb, texel.rgb, texel.a), quad.color.w > 0.5);
+  var col = select(quad.color.rgb, texel.rgb, quad.color.w > 0.5);
 
   // Warm key light: darker away from the pool around the camera target.
   if (view.pool.w > 0.0 && quad.extra.x > 0.0) {
@@ -1637,7 +1637,9 @@ fn fs_main(in: VsOut) -> Out {
     col = mix(col, quad.caret.rgb, clamp(k, 0.0, 1.0));
   }
 
-  let a = coverage * quad.center.w;
+  let a = coverage * quad.center.w * select(1.0, texel.a, quad.color.w > 0.5);
+  // A transparent cutout must not reserve depth over geometry drawn behind it.
+  if (a <= 0.0) { discard; }
   // Negative in front of the focus plane, positive behind it (the post chain's convention).
   let coc = clamp(
     (in.depth - view.dof.x) / max(in.depth, 1e-3) * view.dof.y,

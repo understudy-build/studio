@@ -13,6 +13,16 @@ const STARTER: &[(&str, &str)] = &[
         "tsconfig.json",
         include_str!("../../../author/tsconfig.json"),
     ),
+    ("STUDIO.md", include_str!("SKILL.md")),
+    (
+        "film.schema.json",
+        include_str!("../../../examples/demo/film.schema.json"),
+    ),
+    ("director.ts", include_str!("../../../author/director.ts")),
+    ("framing.ts", include_str!("../../../author/framing.ts")),
+    ("technical.ts", include_str!("../../../author/technical.ts")),
+    ("kinetic.ts", include_str!("../../../author/kinetic.ts")),
+    ("dial.ts", include_str!("../../../author/dial.ts")),
     ("studio.ts", include_str!("../../../author/studio.ts")),
     ("showcase.ts", include_str!("../../../author/showcase.ts")),
     ("gallery.ts", include_str!("../../../author/gallery.ts")),
@@ -47,7 +57,8 @@ pub(super) fn init(dir: &Path) -> Result<(), CliError> {
         }
     }
     println!(
-        "studio stage \"{}\" --frame 84 -o still.png",
+        "studio review \"{}\" -o sheet.png\nstudio stage \"{}\" --frame 84 -o still.png",
+        dir.join("technical.ts").display(),
         dir.join("stage.json").display()
     );
     Ok(())

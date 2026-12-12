@@ -1,16 +1,18 @@
 ---
 name: studio
-description: Render and review software films from screenshots, recordings and timed camera moves with the Studio CLI.
+description: Direct, revise, render and verify local films from footage, software captures, artwork, 3D models and sound with Studio.
 ---
 
-Use a stage for cards, titles, wipes, cursor interaction and timed audio. Use a shot list for close-ups of a display with physical focus and reflections.
+Start with the intended change in the viewer's understanding. Choose a subject and an action for each scene. Name the instant the viewer needs to see, then attach the camera, subject, sound and response to that cue.
 
-1. For a new stage run `studio init film`. Replace the starter SVG with a screenshot or recording, preserving its aspect ratio in the surface size. Resolve asset paths relative to the JSON file.
-2. Run `studio inspect film/stage.json --json`. Fix missing files and check frame rate, duration and dimensions. Frame indices start at zero. Stage keys and click times use seconds.
-3. Render a contact sheet with `studio stage film/stage.json --at 0,1,2.8,3.2 --contact-sheet sheet.png`. Choose times around actual transitions. Inspect framing, type, contrast and the cursor target.
-4. Check a single frame with `studio stage film/stage.json --frame 84 -o still.png` or a range with `--from 60 --to 105 -o excerpt.mp4`. The end is exclusive.
-5. Export with `studio stage film/stage.json --json -o film.mp4`. Run `studio qc film.mp4 --stage film/stage.json`. Check any reported jump against the intended action before delivering the output.
+1. Check `studio doctor --json` and `studio capabilities --json`. A film project needs Node 24, FFmpeg and ffprobe. A native stage can run without Node. Only run trusted TypeScript or JavaScript. Even inspection executes the module.
+2. Run `studio init film` for editable examples and types. Use `technical.ts` for a software interaction, `kinetic.ts` for type and motion, or `dial.ts` for a product turntable. For local footage or a browser capture manifest use `studio ingest take.mp4 -o cut` and edit `cut/film.json`. Paths resolve relative to the project file.
+3. Run `studio inspect film/technical.ts --json` for names and frame ranges. Times use seconds. Marks are zero-based scene frames. A range includes its start and excludes its end. Check a moment with `studio explain film/technical.ts --mark press --json` or `studio export film/technical.ts --mark press -o press.png`.
+4. Run `studio review film/technical.ts --strict -o sheet.png --json`. Read the diagnostics and inspect the PNG. Check type size, framing, continuity and whether the viewer can follow the action. An interaction check uses geometry. Inspect the pixels to confirm what a target actually shows.
+5. Try `studio variants film/technical.ts --mark press -o cameras.png`. Compare a proposed edit with `studio diff film/technical.ts --retime send.press=3.5 -o change.png --json`. Keep an approved timing in the script or repeat the override when rendering. Use `studio draft film/technical.ts --aspect portrait -o draft.mp4` to see the motion. Recompose for each delivery size.
+6. Run `studio export film/technical.ts --strict -o final.mp4 --json`. Check the final event, play the result with sound and inspect any outliers. Use `studio sound final.mp4 --json` and `studio qc final.mp4 --film film/technical.ts --json` to check a delivered movie against its source.
+7. Save the editable source and its local inputs. Use `studio pack film/technical.ts -o release` and `studio verify release` for a portable cut. The pack preserves resolved stages and assets. Reopen the TypeScript for responsive camera and timing edits.
 
-For scripted camera moves, run `cd film && node showcase.ts > showcase.json` with Node 24, then inspect the generated JSON. The local `studio.ts` supports sampled tracks, springs, loops, staggered starts and click sounds. Regenerate the JSON after each edit. Use `studio stage showcase.json --watch --frame 84` from that directory to keep the preview open. Enter a frame number, percentage, `+`, `-` or `q` on stdin.
+For a single stage, run `studio review stage.json -o sheet.png` then `studio stage stage.json --watch --frame 84`. Enter a frame number, percentage, `+`, `-` or `q`. Render a range with `studio stage stage.json --from 60 --to 105 -o excerpt.mp4`. Check a full export with `studio qc movie.mp4 --stage stage.json`.
 
-For a hardware film use `studio validate shots.json`, `studio preview shots.json --page page.png -o sheet.png`, `studio render shots.json --page page.png -o film.mp4`, then `studio qc film.mp4 --shots shots.json`. Use `studio devices` for viewport dimensions. Preserve legibility at delivery size.
+For a physical display with focus and reflections use `studio devices`, `studio validate shots.json`, `studio preview shots.json --page page.png -o sheet.png`, `studio render shots.json --page page.png -o movie.mp4`, then `studio qc movie.mp4 --shots shots.json`.

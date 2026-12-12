@@ -7,10 +7,13 @@
 )]
 
 mod audio;
+mod diagnostics;
 mod init;
 mod inspect;
 mod progress;
+mod project;
 mod selection;
+mod vision;
 mod watch;
 
 use audio::{Mix, SceneAudio};
@@ -50,6 +53,8 @@ use understudy_build_stage::{
 
 #[derive(Debug, Error)]
 enum CliError {
+    #[error("diagnostic already emitted")]
+    Reported,
     #[error("{0}")]
     Device(#[from] DeviceError),
     #[error("{0}")]
@@ -79,7 +84,7 @@ enum CliError {
 #[derive(Parser)]
 #[command(
     name = "studio",
-    about = "Composable Rust primitives for framing, photographing, filming, and verifying software."
+    about = "Direct, render and verify films from stages, footage and authored scenes."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -204,16 +209,34 @@ impl From<CliRecipe> for PhotoRecipe {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Write a runnable stage, sample artwork and JSON schemas. Preserve existing files.
+    #[command(flatten)]
+    Project(project::Task),
+    /// Select review frames and check interactions. Write an annotated contact sheet.
+    Review(vision::ReviewArgs),
+    /// Explain projected geometry, active sources, overlays and sounds at a frame.
+    Explain(vision::ExplainArgs),
+    /// Discover available commands, their arguments, effects and film formats.
+    Capabilities {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe the GPU, Node.js, FFmpeg and available codecs.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write example films, a stage, an agent guide and schemas. Preserve existing files.
     Init {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
     /// Print the Studio authoring and review guide for coding agents.
     Skill,
-    /// Check a stage or shot list and summarize its timing and assets without a GPU.
+    /// Summarize the timing and assets of a film, stage or shot list without a GPU.
     Inspect {
         path: PathBuf,
+        #[command(flatten)]
+        edits: project::Edits,
         #[arg(long)]
         json: bool,
     },
@@ -356,42 +379,8 @@ enum Commands {
         #[arg(long, default_value_t = 540)]
         height: u32,
     },
-    /// Render a shot list as a PNG still, an MP4 or raw RGB24 frames.
-    Render {
-        /// Write newline-delimited progress and output events to stdout.
-        #[arg(long)]
-        json: bool,
-        shots: PathBuf,
-        #[command(flatten)]
-        selection: Selection,
-        #[arg(long)]
-        page: Option<PathBuf>,
-        #[arg(long)]
-        hdri: Option<PathBuf>,
-        #[arg(long)]
-        desk_tex: Option<PathBuf>,
-        /// Optional transparent RGBA PNG, frame sequence, or alpha video composited in sRGB after finish.
-        #[arg(long)]
-        overlay: Option<PathBuf>,
-        /// Optional companion device slug placed beside the primary device (e.g. iphone-18-pro).
-        #[arg(long)]
-        companion_device: Option<String>,
-        /// Screen image/video/sequence for --companion-device.
-        #[arg(long)]
-        companion_page: Option<PathBuf>,
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        #[arg(long, conflicts_with = "frame")]
-        web_out: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliEncoder::X264)]
-        encoder: CliEncoder,
-        #[arg(long, value_enum, default_value_t = CliPreset::Slow)]
-        preset: CliPreset,
-        #[arg(long, default_value_t = 14)]
-        crf: u8,
-        #[arg(long, conflicts_with_all = ["frame", "web_out", "out", "json"])]
-        raw: bool,
-    },
+    /// Render a film or hardware shot list. Hardware shots also support raw RGB24.
+    Render(RenderArgs),
     /// Preview or export a stage with surfaces, camera moves, overlays and sound.
     Stage {
         /// Write newline-delimited progress and output events to stdout.
@@ -503,26 +492,29 @@ enum Commands {
         qc: bool,
     },
     /// Verify an encoded MP4 with ffprobe, signalstats, tblend, and optional contact sheet.
-    Qc {
-        video: PathBuf,
-        #[arg(long)]
-        shots: Option<PathBuf>,
-        #[arg(long)]
-        stage: Option<PathBuf>,
-        #[arg(long)]
-        expected_frames: Option<u32>,
-        #[arg(long)]
-        expected_fps: Option<u32>,
-        #[arg(long)]
-        contact_sheet: Option<PathBuf>,
-    },
+    Qc(QcArgs),
+}
+
+fn machine_output() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|a| a != "--")
+        .any(|a| a == "--json")
 }
 
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(CliError::Reported) => std::process::ExitCode::FAILURE,
+        Err(CliError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe => {
+            std::process::ExitCode::SUCCESS
+        }
         Err(err) => {
-            eprintln!("error: {err}");
+            if machine_output() {
+                eprintln!("{}", diagnostics::error(&err));
+            } else {
+                eprintln!("error: {err}");
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -533,14 +525,39 @@ fn main() -> std::process::ExitCode {
     reason = "top-level CLI subcommand argument dispatch"
 )]
 fn run() -> Result<(), CliError> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().or_else(|e| {
+        if machine_output() && e.use_stderr() {
+            eprintln!("{}",serde_json::json!({"version":1,"event":"error","code":"arguments","message":e.to_string()}));
+            Err(CliError::Reported)
+        } else {
+            e.exit()
+        }
+    })?;
     match cli.command {
+        Commands::Project(task) => project::run(&serde_json::to_value(task)?),
+        Commands::Review(args) if project::is_film(&args.path) => {
+            project::run(&serde_json::json!({"action":"review","args":args}))
+        }
+        Commands::Explain(args) if project::is_film(&args.path) => {
+            project::run(&serde_json::json!({"action":"explain","args":args}))
+        }
+        Commands::Review(args) => vision::review(args),
+        Commands::Explain(args) => vision::explain(args),
+        Commands::Doctor { json } => diagnostics::doctor(json),
+        Commands::Capabilities { json } => diagnostics::capabilities(json),
         Commands::Init { dir } => init::init(&dir),
         Commands::Skill => {
             print!("{}", include_str!("SKILL.md"));
             Ok(())
         }
-        Commands::Inspect { path, json } => inspect::inspect(&path, json),
+        Commands::Inspect { path, json, edits }
+            if edits.requested() || project::authored(&path) =>
+        {
+            project::run(
+                &serde_json::json!({"action":"inspect","path":path,"json":json,"args":edits}),
+            )
+        }
+        Commands::Inspect { path, json, .. } => inspect::inspect(&path, json),
         Commands::Devices => {
             cmd_devices();
             Ok(())
@@ -664,39 +681,11 @@ fn run() -> Result<(), CliError> {
             frames_dir,
             dims: (width, height),
         }),
-        Commands::Render {
-            json,
-            selection,
-            shots,
-            page,
-            hdri,
-            desk_tex,
-            overlay,
-            companion_device,
-            companion_page,
-            out,
-            web_out,
-            encoder,
-            preset,
-            crf,
-            raw,
-        } => cmd_render(RenderArgs {
-            json,
-            selection,
-            shots,
-            page,
-            hdri,
-            desk_tex,
-            overlay,
-            companion_device,
-            companion_page,
-            out,
-            web_out,
-            encoder,
-            preset,
-            crf,
-            raw,
-        }),
+        Commands::Render(args) if project::is_film(&args.shots) => render_project(&args),
+        Commands::Render(args) if args.scene.is_some() => Err(CliError::Usage(
+            "--scene requires a film with named scenes".into(),
+        )),
+        Commands::Render(args) => cmd_render(args),
         Commands::Stage {
             watch,
             json,
@@ -796,21 +785,7 @@ fn run() -> Result<(), CliError> {
             },
             qc,
         }),
-        Commands::Qc {
-            video,
-            shots,
-            stage,
-            expected_frames,
-            expected_fps,
-            contact_sheet,
-        } => cmd_qc(
-            &video,
-            shots.as_deref(),
-            stage.as_deref(),
-            expected_frames,
-            expected_fps,
-            contact_sheet,
-        ),
+        Commands::Qc(args) => cmd_qc(args),
     }
 }
 
@@ -1606,22 +1581,69 @@ fn cmd_preview(args: PreviewArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+#[derive(clap::Args)]
 struct RenderArgs {
+    /// Write newline-delimited progress and output events to stdout.
+    #[arg(long)]
     json: bool,
-    selection: Selection,
+    /// Select a named scene in a film project.
+    #[arg(long)]
+    scene: Option<String>,
     shots: PathBuf,
+    #[command(flatten)]
+    selection: Selection,
+    #[arg(long)]
     page: Option<PathBuf>,
+    #[arg(long)]
     hdri: Option<PathBuf>,
+    #[arg(long)]
     desk_tex: Option<PathBuf>,
+    /// Optional transparent RGBA PNG, frame sequence, or alpha video composited in sRGB after finish.
+    #[arg(long)]
     overlay: Option<PathBuf>,
+    /// Optional companion device slug placed beside the primary device (e.g. iphone-18-pro).
+    #[arg(long)]
     companion_device: Option<String>,
+    /// Screen image/video/sequence for --companion-device.
+    #[arg(long)]
     companion_page: Option<PathBuf>,
+    #[arg(short, long)]
     out: Option<PathBuf>,
+    #[arg(long, conflicts_with = "frame")]
     web_out: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = CliEncoder::X264)]
     encoder: CliEncoder,
+    #[arg(long, value_enum, default_value_t = CliPreset::Slow)]
     preset: CliPreset,
+    #[arg(long, default_value_t = 14)]
     crf: u8,
+    #[arg(long, conflicts_with_all = ["frame", "web_out", "out", "json"])]
     raw: bool,
+}
+
+fn render_project(args: &RenderArgs) -> Result<(), CliError> {
+    if args.page.is_some()
+        || args.hdri.is_some()
+        || args.desk_tex.is_some()
+        || args.overlay.is_some()
+        || args.companion_device.is_some()
+        || args.companion_page.is_some()
+        || args.web_out.is_some()
+        || args.raw
+    {
+        return Err(CliError::Usage(
+            "hardware options require a shot list. Use studio export for film options".into(),
+        ));
+    }
+    let encoder = match args.encoder {
+        CliEncoder::X264 => "x264",
+        CliEncoder::Videotoolbox => "videotoolbox",
+    };
+    project::run(&serde_json::json!({
+        "action":"export", "path":args.shots, "out":args.out, "json":args.json,
+        "args":args.selection, "scene":args.scene, "encoder":encoder,
+        "speed":args.preset.as_str(), "crf":args.crf
+    }))
 }
 
 fn load_still_or_frame(
@@ -2823,14 +2845,42 @@ fn cmd_pipe(args: &PipeArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_qc(
-    video: &Path,
-    shots: Option<&Path>,
-    stage: Option<&Path>,
+#[derive(clap::Args)]
+struct QcArgs {
+    video: PathBuf,
+    #[arg(long)]
+    json: bool,
+    /// Match timing, intended cuts and audio against a film project.
+    #[arg(long, conflicts_with_all=["shots","stage","expected_fps","expected_frames"])]
+    film: Option<PathBuf>,
+    #[arg(long, conflicts_with = "stage")]
+    shots: Option<PathBuf>,
+    #[arg(long)]
+    stage: Option<PathBuf>,
+    #[arg(long)]
     expected_frames: Option<u32>,
+    #[arg(long)]
     expected_fps: Option<u32>,
+    #[arg(long)]
     contact_sheet: Option<PathBuf>,
-) -> Result<(), CliError> {
+}
+
+fn cmd_qc(args: QcArgs) -> Result<(), CliError> {
+    let QcArgs {
+        video,
+        shots,
+        stage,
+        film,
+        expected_frames,
+        expected_fps,
+        contact_sheet,
+        json,
+    } = args;
+    if let Some(path) = film {
+        return project::run(&serde_json::json!({
+            "action":"qc","path":path,"video":video,"contact_sheet":contact_sheet,"json":json
+        }));
+    }
     let mut cfg = VideoQcConfig {
         expected_frames,
         expected_fps,
@@ -2838,16 +2888,17 @@ fn cmd_qc(
         ..Default::default()
     };
     if let Some(sp) = shots {
-        let tl = load_timeline(sp)?;
+        let tl = load_timeline(&sp)?;
         cfg.expected_frames = Some(tl.total_frames());
         cfg.expected_fps = Some(tl.spec().fps);
         cfg.planned_cuts = tl.cut_frames().to_vec();
     } else if let Some(st_path) = stage {
-        let st = Stage::load(st_path)?;
+        let st = Stage::load(&st_path)?;
         cfg.expected_frames = Some(st.total_frames());
         cfg.expected_fps = Some(st.fps);
+        cfg.planned_cuts = st.cuts;
     }
-    print_qc(&verify_video(video, &cfg)?, false)
+    print_qc(&verify_video(&video, &cfg)?, json)
 }
 
 fn print_qc(report: &understudy_build_qc::VideoQcReport, json: bool) -> Result<(), CliError> {

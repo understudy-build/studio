@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::media::{DynamicMedia, MediaKind, MediaOptions, classify_media_path};
 use crate::raster::{BoxError, Raster, ink_box};
-use crate::{Color, DynamicImageSlot, Track};
+use crate::{Color, DynamicImageSlot, StageError, Track};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -127,9 +127,12 @@ pub enum CursorStyle {
 }
 
 /// A click event emitted by [`Cursor`]: briefly dips cursor scale and expands a ripple ring.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Click {
     pub at: f32,
+    /// Surface expected under the hotspot. Used for review, never for positioning.
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default = "default_ripple_duration")]
     pub duration_sec: f32,
     #[serde(default = "default_ripple_radius")]
@@ -367,6 +370,7 @@ pub(crate) enum Prepared {
     Text {
         /// Each word's image (the whole line box, only that word visible) and start time.
         words: Vec<(usize, f32)>,
+        ink: Option<[f32; 4]>,
         rect: [f32; 4],
         rise: Rise,
         opacity: Track,
@@ -400,6 +404,31 @@ pub(crate) struct Prepare<'a> {
 }
 
 impl Overlay {
+    pub(crate) fn validate(&self, index: usize) -> Result<(), StageError> {
+        if let Self::Cursor(cursor) = self
+            && cursor.clicks.iter().any(|click| {
+                click
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.trim().is_empty())
+            })
+        {
+            return Err(StageError::InvalidOverlay {
+                index,
+                problem: "click target must name a surface".into(),
+            });
+        }
+        if let Self::Text(text) = self
+            && text.text.split_whitespace().next().is_none()
+        {
+            return Err(StageError::InvalidOverlay {
+                index,
+                problem: "text has no words".into(),
+            });
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "dispatches preparation for each of the seven Overlay variants"
@@ -673,6 +702,10 @@ impl Text {
 
         Ok(Prepared::Text {
             words: word_images,
+            ink: ink.map(|[x, y, right, bottom]| {
+                let dy = rect[1] * p.scale;
+                [x as f32, y as f32 + dy, right as f32, bottom as f32 + dy]
+            }),
             rect,
             rise: self.rise,
             opacity: self.opacity.clone(),
@@ -832,6 +865,7 @@ impl Prepared {
                 opacity,
                 marker,
                 underline,
+                ..
             } => {
                 let o = opacity.at_frame(index, fps);
                 push_text_sprites(words, *rect, *rise, o, *marker, *underline, t, scale, out);
@@ -1102,6 +1136,7 @@ mod tests {
     #[test]
     fn underline_draws_from_the_chosen_side() {
         let line = |from| Prepared::Text {
+            ink: None,
             words: vec![],
             rect: [0.0, 0.0, 100.0, 10.0],
             rise: Rise {

@@ -7,6 +7,7 @@ mod audio;
 pub mod media;
 mod motion;
 mod overlay;
+mod projection;
 mod raster;
 mod track;
 
@@ -29,6 +30,7 @@ pub use overlay::{
     Click, Cursor, CursorStyle, Font, Marker, Overlay, Rise, Side, Spotlight, Sprite, SpritePaint,
     Text, Underline, WordOrder,
 };
+pub use projection::{Projection, Ray};
 pub use track::{Track, ease_in_out_cubic};
 
 use overlay::{Prepare, Prepared};
@@ -42,6 +44,12 @@ pub enum StageError {
     InvalidFps(u32),
     #[error("invalid duration {0}s (must span at least one frame)")]
     InvalidDuration(f32),
+    #[error("cuts[{index}] = {frame} must increase strictly and lie inside 1..{total}")]
+    InvalidCut {
+        index: usize,
+        frame: u32,
+        total: u32,
+    },
     #[error("{track} has no keys")]
     EmptyTrack { track: String },
     #[error("{track}: key {index} does not come after the key before it")]
@@ -122,6 +130,9 @@ pub struct Stage {
     #[serde(default = "default_fps")]
     pub fps: u32,
     pub duration_sec: f32,
+    /// The first frame of each intentional hard cut. Frame zero starts the film.
+    #[serde(default)]
+    pub cuts: Vec<u32>,
     /// What the camera sees past every surface.
     #[serde(default = "default_background")]
     pub background: Color,
@@ -440,6 +451,16 @@ pub struct Assets {
 }
 
 impl Assets {
+    /// Bounds of the visible ink on a settled text line in output pixels.
+    /// Returns none for other overlay types or a line with no rasterized glyphs.
+    #[must_use]
+    pub fn text_ink(&self, overlay: usize) -> Option<[f32; 4]> {
+        if let Some(Prepared::Text { ink, .. }) = self.overlay.get(overlay) {
+            return *ink;
+        }
+        None
+    }
+
     /// The most overlay sprites any frame can draw.
     #[must_use]
     pub fn max_sprites(&self) -> usize {
@@ -516,18 +537,7 @@ impl Stage {
     /// Returns [`StageError`] describing the first invalid dimension, surface, texture, overlay,
     /// or track encountered.
     pub fn validate(&self) -> Result<(), StageError> {
-        if self.width < 64 || self.height < 64 {
-            return Err(StageError::InvalidDimensions {
-                width: self.width,
-                height: self.height,
-            });
-        }
-        if !(1..=240).contains(&self.fps) {
-            return Err(StageError::InvalidFps(self.fps));
-        }
-        if !self.duration_sec.is_finite() || self.total_frames() == 0 {
-            return Err(StageError::InvalidDuration(self.duration_sec));
-        }
+        self.validate_timing()?;
         let cam = &self.camera;
         let mut tracks: Vec<(String, &Track)> = vec![
             ("camera.target[0]".into(), &cam.target[0]),
@@ -594,14 +604,7 @@ impl Stage {
             clip.validate(index)?;
         }
         for (i, o) in self.overlay.iter().enumerate() {
-            if let Overlay::Text(text) = o
-                && text.text.split_whitespace().next().is_none()
-            {
-                return Err(StageError::InvalidOverlay {
-                    index: i,
-                    problem: "text has no words".into(),
-                });
-            }
+            o.validate(i)?;
             o.collect_tracks(i, &mut tracks);
         }
         for (name, track) in tracks {
@@ -614,6 +617,34 @@ impl Stage {
             if let Some(index) = track.unordered_key() {
                 return Err(StageError::UnorderedKeys { track: name, index });
             }
+        }
+        Ok(())
+    }
+
+    fn validate_timing(&self) -> Result<(), StageError> {
+        if self.width < 64 || self.height < 64 {
+            return Err(StageError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if !(1..=240).contains(&self.fps) {
+            return Err(StageError::InvalidFps(self.fps));
+        }
+        let total = self.total_frames();
+        if !self.duration_sec.is_finite() || total == 0 || total == u32::MAX {
+            return Err(StageError::InvalidDuration(self.duration_sec));
+        }
+        let mut previous = 0;
+        for (index, &frame) in self.cuts.iter().enumerate() {
+            if frame <= previous || frame >= total {
+                return Err(StageError::InvalidCut {
+                    index,
+                    frame,
+                    total,
+                });
+            }
+            previous = frame;
         }
         Ok(())
     }
@@ -802,6 +833,20 @@ impl Stage {
     #[must_use]
     pub fn frame(&self, index: u32, assets: &Assets) -> Frame {
         self.frame_with_override(index, assets, None)
+    }
+
+    /// Sprites grouped by their source overlay. Empty entries are hidden at this frame.
+    #[must_use]
+    pub fn sprites_at(&self, index: u32, assets: &Assets) -> Vec<Vec<Sprite>> {
+        assets
+            .overlay
+            .iter()
+            .map(|item| {
+                let mut sprites = Vec::new();
+                item.sprites(index, self.fps, self.px_scale, &mut sprites);
+                sprites
+            })
+            .collect()
     }
 
     /// Evaluates frame `index`, optionally applying per-frame camera and surface overrides from a
