@@ -1,9 +1,9 @@
 //! Automated screen-fill, legibility, cut-blink, and contact-sheet verification for software films
 //! and photos.
 
-use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use image::{GenericImage as _, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -355,12 +355,12 @@ struct FfprobeFormat {
     duration: Option<String>,
 }
 
-/// Runs `ffprobe`, `signalstats`, and `tblend=all_mode=difference` against an encoded MP4.
+/// Measures per-frame luma and frame differences in one pass over the encoded MP4.
 ///
 /// # Errors
 ///
 /// Returns [`QcError`] if `ffprobe` or `ffmpeg` fails, JSON/stats output cannot be parsed, or
-/// temporary files cannot be read or written.
+/// the requested contact sheet cannot be written.
 #[expect(
     clippy::too_many_lines,
     reason = "sequential video probe, filter-graph pass, and threshold evaluation"
@@ -397,49 +397,17 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
         message: "no video stream found".to_owned(),
     })?;
 
-    let tmp_dir = std::env::temp_dir().join(format!("understudy-qc-{}", std::process::id()));
-    fs::create_dir_all(&tmp_dir).map_err(|source| QcError::Io {
-        path: tmp_dir.clone(),
-        source,
-    })?;
-    let luma_path = tmp_dir.join("luma.txt");
-    let diff_path = tmp_dir.join("diff.txt");
-
-    // Decode once and split into parallel signalstats + tblend difference streams
-    let filter_graph = format!(
-        "[0:v]scale=320:-1,split=2[a][b];\
-         [a]signalstats,metadata=print:file={}[o1];\
-         [b]tblend=all_mode=difference,signalstats,metadata=print:file={}[o2]",
-        luma_path.display(),
-        diff_path.display()
-    );
-    run_ffmpeg(&[
-        "-y",
-        "-i",
-        &video_path.to_string_lossy(),
-        "-filter_complex",
-        &filter_graph,
-        "-map",
-        "[o1]",
-        "-f",
-        "null",
-        "-",
-        "-map",
-        "[o2]",
-        "-f",
-        "null",
-        "-",
-    ])?;
-
-    let yavgs = parse_yavg_file(&luma_path)?;
-    let diffs = parse_yavg_file(&diff_path)?;
-    drop(fs::remove_dir_all(&tmp_dir));
-
-    let frames = stream
+    let declared_frames = stream
         .nb_frames
         .as_deref()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(yavgs.len() as u32);
+        .and_then(|s| s.parse::<u32>().ok());
+    let sheet = config
+        .contact_sheet_out
+        .as_deref()
+        .zip(declared_frames)
+        .map(|(out, frames)| (out, sheet_filter(config, frames)));
+    let trace = measure(video_path, sheet)?;
+    let frames = declared_frames.unwrap_or(trace.len() as u32);
     let duration_sec = stream
         .duration
         .as_deref()
@@ -458,20 +426,24 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
     let mut blinks = Vec::new();
     let mut cuts = Vec::new();
 
-    for i in 1..yavgs.len() {
-        let step = (yavgs[i] - yavgs[i - 1]).abs();
+    let mut stray_jump_frames = Vec::new();
+    let planned: std::collections::BTreeSet<_> = config.planned_cuts.iter().copied().collect();
+    for i in 1..trace.len() {
+        let step = (trace[i].luma - trace[i - 1].luma).abs();
         let fi = i as u32;
-        if config.planned_cuts.contains(&fi) {
-            let diff_yavg = diffs.get(i.saturating_sub(1)).copied();
+        if planned.contains(&fi) {
             cuts.push(CutMeasurement {
                 frame: fi,
                 luma_step: step,
-                diff_yavg,
+                diff_yavg: Some(trace[i].difference),
             });
-            if i >= 2 && (yavgs[i - 1] - yavgs[i - 2]).abs() > config.max_non_cut_luma_step {
+            if i >= 2
+                && (trace[i - 1].luma - trace[i - 2].luma).abs() > config.max_non_cut_luma_step
+            {
                 blinks.push(fi - 1);
             }
-            if i + 1 < yavgs.len() && (yavgs[i + 1] - yavgs[i]).abs() > config.max_non_cut_luma_step
+            if i + 1 < trace.len()
+                && (trace[i + 1].luma - trace[i].luma).abs() > config.max_non_cut_luma_step
             {
                 blinks.push(fi + 1);
             }
@@ -479,52 +451,45 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
             max_non_cut = step;
             max_non_cut_frame = fi;
         }
-    }
-
-    let mut stray_jump_frames = Vec::new();
-    for (i, &d) in diffs.iter().enumerate() {
-        let fi = (i + 1) as u32;
-        let near_cut = config.planned_cuts.iter().any(|&c| fi.abs_diff(c) <= 1);
-        if !near_cut && d > config.max_stray_diff_yavg {
+        if trace[i].difference > config.max_stray_diff_yavg
+            && planned
+                .range(fi - 1..=fi.saturating_add(1))
+                .next()
+                .is_none()
+        {
             stray_jump_frames.push(fi);
         }
     }
 
-    if let Some(sheet_out) = &config.contact_sheet_out {
-        let mut picks = Vec::new();
-        let mut boundaries = vec![0_u32];
-        boundaries.extend(config.planned_cuts.iter().copied());
-        boundaries.push(frames);
-        for w in boundaries.windows(2) {
-            picks.push(u32::midpoint(w[0], w[1]));
-        }
-        if let Some(&first_cut) = config.planned_cuts.first() {
-            picks.push(first_cut.saturating_sub(1));
-            picks.push(first_cut);
-        }
-        picks.sort_unstable();
-        picks.dedup();
-        let select_expr = picks
-            .iter()
-            .map(|n| format!("eq(n\\,{n})"))
-            .collect::<Vec<_>>()
-            .join("+");
-        let rows = (picks.len() as u32).div_ceil(2).max(1);
-        run_ffmpeg(&[
-            "-y",
-            "-i",
-            &video_path.to_string_lossy(),
-            "-vf",
-            &format!("select='{select_expr}',scale=640:-1,tile=2x{rows}"),
-            "-frames:v",
-            "1",
-            "-vsync",
-            "0",
-            &sheet_out.to_string_lossy(),
-        ])?;
+    // Some containers have no frame count. Only then do we need a second
+    // decode to locate the midpoint of the last shot.
+    if declared_frames.is_none()
+        && let Some(sheet_out) = &config.contact_sheet_out
+    {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(video_path)
+            .args([
+                "-vf",
+                &sheet_filter(config, frames),
+                "-frames:v",
+                "1",
+                "-fps_mode",
+                "passthrough",
+            ])
+            .arg(sheet_out)
+            .output()
+            .map_err(|error| ffmpeg_error(&error))?;
+        ensure_success(&out)?;
     }
 
     let mut failures = Vec::new();
+    if trace.len() != frames as usize {
+        failures.push(format!(
+            "video declares {frames} frames, decoded {}",
+            trace.len()
+        ));
+    }
     if let Some(exp) = config.expected_frames
         && frames != exp
     {
@@ -571,14 +536,37 @@ pub fn verify_video(video_path: &Path, config: &VideoQcConfig) -> Result<VideoQc
     })
 }
 
-fn run_ffmpeg(args: &[&str]) -> Result<(), QcError> {
-    let out = Command::new("ffmpeg")
-        .args(args)
-        .output()
-        .map_err(|e| QcError::ToolFailed {
-            tool: "ffmpeg",
-            message: e.to_string(),
-        })?;
+fn sheet_filter(config: &VideoQcConfig, frames: u32) -> String {
+    let mut picks = Vec::new();
+    let mut boundaries = vec![0_u32];
+    boundaries.extend(config.planned_cuts.iter().copied());
+    boundaries.push(frames);
+    for w in boundaries.windows(2) {
+        picks.push(u32::midpoint(w[0], w[1]));
+    }
+    if let Some(&first_cut) = config.planned_cuts.first() {
+        picks.push(first_cut.saturating_sub(1));
+        picks.push(first_cut);
+    }
+    picks.sort_unstable();
+    picks.dedup();
+    let select_expr = picks
+        .iter()
+        .map(|n| format!("eq(n\\,{n})"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let rows = (picks.len() as u32).div_ceil(2).max(1);
+    format!("select='{select_expr}',scale=640:-1,tile=2x{rows}")
+}
+
+fn ffmpeg_error(error: &std::io::Error) -> QcError {
+    QcError::ToolFailed {
+        tool: "ffmpeg",
+        message: error.to_string(),
+    }
+}
+
+fn ensure_success(out: &std::process::Output) -> Result<(), QcError> {
     if !out.status.success() {
         return Err(QcError::ToolFailed {
             tool: "ffmpeg",
@@ -588,20 +576,90 @@ fn run_ffmpeg(args: &[&str]) -> Result<(), QcError> {
     Ok(())
 }
 
-fn parse_yavg_file(path: &Path) -> Result<Vec<f32>, QcError> {
-    let text = fs::read_to_string(path).map_err(|source| QcError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut vals = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("lavfi.signalstats.YAVG=")
-            && let Ok(v) = rest.trim().parse::<f32>()
-        {
-            vals.push(v);
-        }
+#[derive(Debug)]
+struct Measurement {
+    luma: f32,
+    difference: f32,
+}
+
+// signalstats already computes the mean absolute luma difference from the
+// previous frame (YDIF). Do not recompute it with a second filter chain.
+fn measure(video: &Path, sheet: Option<(&Path, String)>) -> Result<Vec<Measurement>, QcError> {
+    let stats = "scale=320:-1,signalstats,metadata=print:file=-";
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-nostdin", "-xerror", "-y", "-i"])
+        .arg(video);
+    if let Some((sheet, tiles)) = sheet {
+        let graph = format!("[0:v:0]split=2[a][b];[a]{stats}[stats];[b]{tiles}[tiles]");
+        cmd.args([
+            "-filter_complex",
+            &graph,
+            "-map",
+            "[tiles]",
+            "-frames:v",
+            "1",
+            "-fps_mode",
+            "passthrough",
+        ])
+        .arg(sheet)
+        .args(["-map", "[stats]"]);
+    } else {
+        cmd.args(["-map", "0:v:0", "-vf", stats]);
     }
-    Ok(vals)
+    let mut child = cmd
+        .args(["-f", "null", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| ffmpeg_error(&error))?;
+    let pipe = child.stdout.take().ok_or_else(|| QcError::ToolFailed {
+        tool: "ffmpeg",
+        message: "no statistics pipe".to_owned(),
+    })?;
+    // Drain both pipes. Keep only the two measurements per frame even for
+    // long films, and include FFmpeg's own diagnostic on decode failure.
+    let reader = std::thread::spawn(move || read_measurements(BufReader::new(pipe)));
+    let out = child
+        .wait_with_output()
+        .map_err(|error| ffmpeg_error(&error))?;
+    let result = reader.join().map_err(|_panic| QcError::ToolFailed {
+        tool: "ffmpeg",
+        message: "statistics reader panicked".to_owned(),
+    })?;
+    ensure_success(&out)?;
+    result
+}
+
+fn read_measurements<R: BufRead>(mut input: R) -> Result<Vec<Measurement>, QcError> {
+    let invalid = || QcError::ToolFailed {
+        tool: "ffmpeg",
+        message: "incomplete frame statistics".to_owned(),
+    };
+    let mut trace = Vec::new();
+    let mut line = String::new();
+    let mut luma = None;
+    while input
+        .read_line(&mut line)
+        .map_err(|error| ffmpeg_error(&error))?
+        > 0
+    {
+        if let Some(value) = line.strip_prefix("lavfi.signalstats.YAVG=") {
+            if luma.is_some() {
+                return Err(invalid());
+            }
+            luma = Some(value.trim().parse::<f32>().map_err(|_parse| invalid())?);
+        } else if let Some(value) = line.strip_prefix("lavfi.signalstats.YDIF=") {
+            trace.push(Measurement {
+                luma: luma.take().ok_or_else(invalid)?,
+                difference: value.trim().parse().map_err(|_parse| invalid())?,
+            });
+        }
+        line.clear();
+    }
+    if trace.is_empty() || luma.is_some() {
+        return Err(invalid());
+    }
+    Ok(trace)
 }
 
 #[cfg(test)]

@@ -1134,9 +1134,9 @@ struct DofHalfUniforms {
   full_res: vec2<f32>,
   half_res: vec2<f32>,
   frame_seed: f32,
-  max_blur_px: f32,
   _pad0: f32,
   _pad1: f32,
+  _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: DofHalfUniforms;
@@ -1246,6 +1246,7 @@ struct FinishPackUniforms {
   _pad2: f32,
 };
 
+override depth_of_field: bool;
 @group(0) @binding(0) var<uniform> u: FinishPackUniforms;
 @group(0) @binding(1) var scene_col: texture_2d<f32>;
 @group(0) @binding(2) var dof_half_tex: texture_2d<f32>;
@@ -1280,6 +1281,7 @@ fn hash12(p: vec2<f32>) -> f32 {
 
 fn sample_composited(uv: vec2<f32>) -> vec3<f32> {
   let sharp = textureSampleLevel(scene_col, lin_samp, uv, 0.0);
+  if (!depth_of_field) { return sharp.rgb; }
   let dof = textureSampleLevel(dof_half_tex, lin_samp, uv, 0.0);
   let blend = max(dof.a, smoothstep(0.65, 2.4, abs(sharp.a)));
   return mix(sharp.rgb, dof.rgb, blend);
@@ -1444,6 +1446,8 @@ struct FinishRgbaUniforms {
   vignette: f32,
   tone: f32,      // 1 = film tone curve and tint, 0 = neutral
   ca_strength: f32,
+  depth_of_field: u32,
+  _pad: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: FinishRgbaUniforms;
@@ -1479,6 +1483,7 @@ fn hash12(p: vec2<f32>) -> f32 {
 
 fn sample_composited(uv: vec2<f32>) -> vec3<f32> {
   let sharp = textureSampleLevel(scene_col, lin_samp, uv, 0.0);
+  if (u.depth_of_field == 0u) { return sharp.rgb; }
   let dof = textureSampleLevel(dof_half_tex, lin_samp, uv, 0.0);
   let blend = max(dof.a, smoothstep(0.65, 2.4, abs(sharp.a)));
   return mix(sharp.rgb, dof.rgb, blend);
@@ -1600,22 +1605,23 @@ fn fs_main(in: VsOut) -> Out {
   let soft = max(quad.half_v.w, max(fwidth(sdf), 1e-5));
   let coverage = 1.0 - smoothstep(-soft * 0.5, soft * 0.5, sdf);
 
-  // Sample everything in uniform control flow, then choose.
-  let prev = textureSample(tex_prev, samp, in.uv);
-  let cur = textureSample(tex_cur, samp, in.uv);
-  let span = max(quad.detail.zw - quad.detail.xy, vec2<f32>(1e-6));
-  let detail = textureSample(tex_detail, samp, clamp((in.uv - quad.detail.xy) / span, vec2<f32>(0.0), vec2<f32>(1.0)));
-
-  var texel = cur;
-  if (quad.wipe.y > 0.5) {
-    texel = select(prev, cur, in.uv.x >= quad.wipe.x);
-  } else if (quad.wipe.y < -0.5) {
-    texel = select(prev, cur, in.uv.x <= quad.wipe.x);
+  // Branch only on per-draw uniforms so texture derivatives stay well defined.
+  var texel = vec4<f32>(quad.color.rgb, 1.0);
+  if (quad.color.w > 0.5) {
+    texel = textureSample(tex_cur, samp, in.uv);
+    if (abs(quad.wipe.y) > 0.5) {
+      let prev = textureSample(tex_prev, samp, in.uv);
+      let revealed = select(in.uv.x <= quad.wipe.x, in.uv.x >= quad.wipe.x, quad.wipe.y > 0.0);
+      texel = select(prev, texel, revealed);
+    }
+    if (quad.detail.z > quad.detail.x) {
+      let span = max(quad.detail.zw - quad.detail.xy, vec2<f32>(1e-6));
+      let detail = textureSample(tex_detail, samp, clamp((in.uv - quad.detail.xy) / span, vec2<f32>(0.0), vec2<f32>(1.0)));
+      let in_detail = all(in.uv >= quad.detail.xy) && all(in.uv <= quad.detail.zw);
+      texel = select(texel, detail, in_detail);
+    }
   }
-  let in_detail = quad.detail.z > quad.detail.x
-    && all(in.uv >= quad.detail.xy) && all(in.uv <= quad.detail.zw);
-  texel = select(texel, detail, in_detail);
-  var col = select(quad.color.rgb, texel.rgb, quad.color.w > 0.5);
+  var col = texel.rgb;
 
   // Warm key light: darker away from the pool around the camera target.
   if (view.pool.w > 0.0 && quad.extra.x > 0.0) {
@@ -1637,7 +1643,7 @@ fn fs_main(in: VsOut) -> Out {
     col = mix(col, quad.caret.rgb, clamp(k, 0.0, 1.0));
   }
 
-  let a = coverage * quad.center.w * select(1.0, texel.a, quad.color.w > 0.5);
+  let a = coverage * quad.center.w * texel.a;
   // A transparent cutout must not reserve depth over geometry drawn behind it.
   if (a <= 0.0) { discard; }
   // Negative in front of the focus plane, positive behind it (the post chain's convention).

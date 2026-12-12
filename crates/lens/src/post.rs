@@ -1,12 +1,12 @@
 //! Scene-agnostic post chain: mip pyramid, half-resolution optical DoF, film finish, and
 //! readback as RGBA8 or GPU-packed BT.709 YUV.
 //!
-//! A scene pass renders into the target the render methods hand it: linear RGB in `.rgb` and the signed circle of
-//! confusion in pixels in `.a` (negative in front of the focus plane, positive behind it).
+//! A scene pass writes linear RGB into `.rgb`. Frames with depth of field also carry the signed
+//! circle of confusion in `.a` (negative in front of the focus plane, positive behind it).
 //! Everything after that pass is shared by every scene the engine can draw.
 
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -51,7 +51,7 @@ impl Tone {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameInfo {
     pub frame_index: u32,
-    pub max_blur_px: f32,
+    pub depth_of_field: bool,
 }
 
 #[repr(C)]
@@ -60,9 +60,7 @@ struct DofHalfUniforms {
     full_res: [f32; 2],
     half_res: [f32; 2],
     frame_seed: f32,
-    max_blur_px: f32,
-    _pad0: f32,
-    _pad1: f32,
+    _pad: [f32; 3],
 }
 
 #[repr(C)]
@@ -75,6 +73,8 @@ struct FinishRgbaUniforms {
     vignette: f32,
     tone: f32,
     ca_strength: f32,
+    depth_of_field: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -99,7 +99,8 @@ struct FinishPackUniforms {
 
 #[derive(Debug)]
 struct YuvPacker {
-    pipeline: wgpu::ComputePipeline,
+    sharp: OnceLock<wgpu::ComputePipeline>,
+    optical: OnceLock<wgpu::ComputePipeline>,
     bgl: wgpu::BindGroupLayout,
     ubuf: wgpu::Buffer,
     bg: wgpu::BindGroup,
@@ -108,6 +109,85 @@ struct YuvPacker {
     frame_bytes: u64,
     u_word_offset: u32,
     v_word_offset: u32,
+}
+
+impl YuvPacker {
+    // Each invocation finishes 16 pixels. Specialize the blur branch out of the inner
+    // loop and compile only the variants the stream actually uses.
+    fn pipeline(&self, device: &wgpu::Device, depth_of_field: bool) -> &wgpu::ComputePipeline {
+        let slot = if depth_of_field {
+            &self.optical
+        } else {
+            &self.sharp
+        };
+        slot.get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("finish-pack-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::FINISH_PACK_WGSL.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("finish-pack-pl"),
+                bind_group_layouts: &[Some(&self.bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("finish-and-pack"),
+                layout: Some(&pl),
+                module: &shader,
+                entry_point: Some("finish_and_pack"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("depth_of_field", f64::from(depth_of_field))],
+                    ..Default::default()
+                },
+                cache: None,
+            })
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RgbaReadback {
+    final_tex: wgpu::Texture,
+    final_view: wgpu::TextureView,
+    staging_buf: wgpu::Buffer,
+    padded_bytes_per_row: u32,
+}
+
+impl RgbaReadback {
+    fn new(device: &wgpu::Device, (w, h): (u32, u32)) -> Self {
+        let final_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("final-tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let final_view = final_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = (w * 4).div_ceil(align) * align;
+        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback-staging"),
+            size: u64::from(padded_bytes_per_row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            final_tex,
+            final_view,
+            staging_buf,
+            padded_bytes_per_row,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -133,11 +213,11 @@ pub(crate) struct PostChain {
     finish_rgba_ubuf: wgpu::Buffer,
     finish_rgba_bg: wgpu::BindGroup,
 
-    final_tex: wgpu::Texture,
-    final_view: wgpu::TextureView,
-    staging_buf: wgpu::Buffer,
-    padded_bytes_per_row: u32,
-    yuv_packer: Option<YuvPacker>,
+    overlay: wgpu::TextureView,
+    // At 4K either output path owns about 60 MiB of targets and staging buffers.
+    // Allocate each on its first use and keep it for subsequent frames.
+    rgba: OnceLock<RgbaReadback>,
+    yuv_packer: OnceLock<YuvPacker>,
 }
 
 impl PostChain {
@@ -224,23 +304,6 @@ impl PostChain {
             texture_binding_view_dimension: None,
         });
         let dof_half_view = dof_half_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let final_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("final-tex"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let final_view = final_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let dof_half_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dof-half-ubuf"),
@@ -402,28 +465,6 @@ impl PostChain {
             ],
         });
 
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bytes_per_row = (w * 4).div_ceil(align) * align;
-        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback-staging"),
-            size: u64::from(padded_bytes_per_row * h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        // Streaming video path: fused finish + YUV420p/NV12 compute packer
-        let yuv_packer = (w.is_multiple_of(8) && h.is_multiple_of(2)).then(|| {
-            build_yuv_packer(
-                device,
-                &scene_col_full_view,
-                &dof_half_view,
-                overlay,
-                lin_sampler,
-                w,
-                h,
-            )
-        });
-
         #[expect(
             clippy::expect_used,
             reason = "SCENE_MIPS is constant 5, so mip_views always contains mip 0"
@@ -450,11 +491,9 @@ impl PostChain {
             finish_rgba_bgl,
             finish_rgba_ubuf,
             finish_rgba_bg,
-            final_tex,
-            final_view,
-            staging_buf,
-            padded_bytes_per_row,
-            yuv_packer,
+            overlay: overlay.clone(),
+            rgba: OnceLock::new(),
+            yuv_packer: OnceLock::new(),
         }
     }
 
@@ -490,7 +529,8 @@ impl PostChain {
                 },
             ],
         });
-        if let Some(packer) = &mut self.yuv_packer {
+        self.overlay = overlay.clone();
+        if let Some(packer) = self.yuv_packer.get_mut() {
             packer.bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("finish-pack-bg"),
                 layout: &packer.bgl,
@@ -529,23 +569,25 @@ impl PostChain {
     }
 
     pub(crate) const fn can_pack_yuv(&self) -> bool {
-        self.yuv_packer.is_some()
+        self.width.is_multiple_of(8) && self.height.is_multiple_of(2)
     }
 
     fn write_dof_uniforms(&self, queue: &wgpu::Queue, frame: FrameInfo) {
+        if !frame.depth_of_field {
+            return;
+        }
         let dof_u = DofHalfUniforms {
             full_res: [self.width as f32, self.height as f32],
             half_res: [self.half_width as f32, self.half_height as f32],
             frame_seed: (frame.frame_index + 1) as f32,
-            max_blur_px: frame.max_blur_px,
-            _pad0: 0.0,
-            _pad1: 0.0,
+            _pad: [0.0; 3],
         };
         queue.write_buffer(&self.dof_half_ubuf, 0, bytemuck::bytes_of(&dof_u));
     }
 
-    fn encode_mips_and_dof(&self, enc: &mut wgpu::CommandEncoder) {
-        {
+    fn encode_mips_and_dof(&self, enc: &mut wgpu::CommandEncoder, frame: FrameInfo) {
+        // Halation also samples the pyramid, including on frames without optical blur.
+        if frame.depth_of_field || self.finish.halation > 0.0 {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("downsample-mips-pass"),
                 timestamp_writes: None,
@@ -557,8 +599,8 @@ impl PostChain {
                 self.half_height.div_ceil(16),
                 1,
             );
-        };
-        {
+        }
+        if frame.depth_of_field {
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dof-half-pass"),
                 timestamp_writes: None,
@@ -582,6 +624,9 @@ impl PostChain {
         frame: FrameInfo,
         scene: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
     ) -> Result<Vec<u8>, LensError> {
+        let rgba = self
+            .rgba
+            .get_or_init(|| RgbaReadback::new(device, self.dimensions()));
         self.write_dof_uniforms(queue, frame);
         let finish_u = FinishRgbaUniforms {
             res: [self.width as f32, self.height as f32],
@@ -591,6 +636,8 @@ impl PostChain {
             vignette: self.finish.vignette,
             tone: self.finish.tone.uniform(),
             ca_strength: self.ca_strength,
+            depth_of_field: u32::from(frame.depth_of_field),
+            _pad: 0,
         };
         queue.write_buffer(&self.finish_rgba_ubuf, 0, bytemuck::bytes_of(&finish_u));
 
@@ -598,12 +645,12 @@ impl PostChain {
             label: Some("lens-rgba-enc"),
         });
         scene(&mut enc, &self.target);
-        self.encode_mips_and_dof(&mut enc);
+        self.encode_mips_and_dof(&mut enc, frame);
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("finish-rgba-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.final_view,
+                    view: &rgba.final_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -622,16 +669,16 @@ impl PostChain {
         };
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.final_tex,
+                texture: &rgba.final_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.staging_buf,
+                buffer: &rgba.staging_buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(self.padded_bytes_per_row),
+                    bytes_per_row: Some(rgba.padded_bytes_per_row),
                     rows_per_image: Some(self.height),
                 },
             },
@@ -643,7 +690,7 @@ impl PostChain {
         );
 
         let sub = queue.submit([enc.finish()]);
-        let slice = self.staging_buf.slice(..);
+        let slice = rgba.staging_buf.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             drop(tx.send(res));
@@ -660,14 +707,18 @@ impl PostChain {
             .get_mapped_range()
             .map_err(|e| LensError::Readback(e.to_string()))?;
         let unpadded = (self.width * 4) as usize;
-        let padded = self.padded_bytes_per_row as usize;
-        let mut out = vec![0_u8; unpadded * self.height as usize];
-        for y in 0..self.height as usize {
-            out[y * unpadded..(y + 1) * unpadded]
-                .copy_from_slice(&mapped[y * padded..y * padded + unpadded]);
-        }
+        let padded = rgba.padded_bytes_per_row as usize;
+        let out = if padded == unpadded {
+            mapped.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(unpadded * self.height as usize);
+            for row in mapped.chunks_exact(padded) {
+                out.extend_from_slice(&row[..unpadded]);
+            }
+            out
+        };
         drop(mapped);
-        self.staging_buf.unmap();
+        rgba.staging_buf.unmap();
         Ok(out)
     }
 
@@ -699,12 +750,15 @@ impl PostChain {
             rx: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
         }
 
-        let packer = self.yuv_packer.as_ref().ok_or_else(|| {
-            LensError::Readback(format!(
+        if !self.can_pack_yuv() {
+            return Err(LensError::Readback(format!(
                 "YUV GPU packing requires width%8==0 and height%2==0 (got {}x{})",
                 self.width, self.height
-            ))
-        })?;
+            )));
+        }
+        let packer = self
+            .yuv_packer
+            .get_or_init(|| build_yuv_packer(device, self));
         let packed_nv12 = match format {
             YuvFormat::Planar420 => 0_u32,
             YuvFormat::Nv12 => 1_u32,
@@ -765,13 +819,13 @@ impl PostChain {
                 _pad2: 0.0,
             };
             queue.write_buffer(&packer.ubuf, 0, bytemuck::bytes_of(&pack_u));
-            self.encode_mips_and_dof(&mut enc);
+            self.encode_mips_and_dof(&mut enc, frame);
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("finish-pack-yuv-pass"),
                     timestamp_writes: None,
                 });
-                cp.set_pipeline(&packer.pipeline);
+                cp.set_pipeline(packer.pipeline(device, frame.depth_of_field));
                 cp.set_bind_group(0, &packer.bg, &[]);
                 cp.dispatch_workgroups(
                     (self.width / 8).div_ceil(16),
@@ -808,19 +862,8 @@ impl PostChain {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential compute pipeline, bind-group, and staging-ring construction for YUV packing"
-)]
-fn build_yuv_packer(
-    device: &wgpu::Device,
-    scene_col_full_view: &wgpu::TextureView,
-    dof_half_view: &wgpu::TextureView,
-    overlay: &wgpu::TextureView,
-    lin_sampler: &wgpu::Sampler,
-    w: u32,
-    h: u32,
-) -> YuvPacker {
+fn build_yuv_packer(device: &wgpu::Device, post: &PostChain) -> YuvPacker {
+    let (w, h) = post.dimensions();
     let y_bytes = u64::from(w * h);
     let uv_bytes = u64::from((w / 2) * (h / 2));
     let frame_bytes = y_bytes + uv_bytes * 2;
@@ -854,10 +897,6 @@ fn build_yuv_packer(
         })
     });
 
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("finish-pack-wgsl"),
-        source: wgpu::ShaderSource::Wgsl(shaders::FINISH_PACK_WGSL.into()),
-    });
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("finish-pack-bgl"),
         entries: &[
@@ -878,19 +917,6 @@ fn build_yuv_packer(
             tex_entry(5, wgpu::ShaderStages::COMPUTE, false),
         ],
     });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("finish-pack-pl"),
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("finish-and-pack"),
-        layout: Some(&pl),
-        module: &shader,
-        entry_point: Some("finish_and_pack"),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
-        cache: None,
-    });
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("finish-pack-bg"),
         layout: &bgl,
@@ -901,15 +927,15 @@ fn build_yuv_packer(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(scene_col_full_view),
+                resource: wgpu::BindingResource::TextureView(&post.scene_col_full_view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(dof_half_view),
+                resource: wgpu::BindingResource::TextureView(&post.dof_half_view),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::Sampler(lin_sampler),
+                resource: wgpu::BindingResource::Sampler(&post.lin_sampler),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
@@ -917,13 +943,14 @@ fn build_yuv_packer(
             },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: wgpu::BindingResource::TextureView(overlay),
+                resource: wgpu::BindingResource::TextureView(&post.overlay),
             },
         ],
     });
 
     YuvPacker {
-        pipeline,
+        sharp: OnceLock::new(),
+        optical: OnceLock::new(),
         bgl,
         ubuf,
         bg,

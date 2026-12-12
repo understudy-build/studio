@@ -93,8 +93,14 @@ impl Scene {
             ));
         }
         let motion = load_motion_track(motion_path.as_deref(), &stage)?;
-        let assets = stage.prepare(base, 2.0)?;
-        let audio = analysis::sounds(&stage, base);
+        let (assets, audio) = std::thread::scope(|scope| {
+            let audio = scope.spawn(|| analysis::sounds(&stage, base));
+            let assets = stage.prepare(base, 2.0)?;
+            let audio = audio.join().map_err(|panic| {
+                CliError::Usage(format!("audio probe thread panicked: {panic:?}"))
+            })?;
+            Ok::<_, CliError>((assets, audio))
+        })?;
         Ok(Self {
             path,
             motion_path,

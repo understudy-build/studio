@@ -2322,7 +2322,7 @@ impl Review<'_> {
         let fps = stage.fps as f32;
 
         let mut dynamic = if assets.has_dynamic_media() {
-            Some(assets.open_dynamic_streams(fps)?)
+            Some(assets.open_range_streams(fps, film.range.clone())?)
         } else {
             None
         };

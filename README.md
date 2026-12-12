@@ -35,6 +35,7 @@ Read [the agent workflow](docs/films.md) for revisions, exports, MCP and portabl
 
 - [Direct scenes and compose shots](docs/director.md) with subjects, camera moves, marks, responsive layouts and captions.
 - [Import captures or footage](docs/ingest.md) with optional browser regions in CSS pixels.
+- [Measure render and review times](docs/performance.md) on your own film, including cold and repeated exports.
 - [Review a cut and investigate a frame](docs/vision.md) using projected geometry and event diagnostics.
 - [Edit footage and mix sound](docs/media.md) with a narrated eclipse and a short coastal film. Run `sh examples/stories.sh` from the repository root to generate both.
 

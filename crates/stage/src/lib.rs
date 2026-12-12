@@ -33,6 +33,7 @@ pub use overlay::{
 pub use projection::{Projection, Ray};
 pub use track::{Track, ease_in_out_cubic};
 
+use media::Selection;
 use overlay::{Prepare, Prepared};
 use raster::Raster;
 
@@ -408,6 +409,14 @@ pub(crate) struct DynamicImageSlot {
     pub media: DynamicMedia,
 }
 
+impl DynamicImageSlot {
+    fn local_frame(&self, frame: u32, fps: f32) -> Option<u64> {
+        // Match the f32 clock used by Stage::frame and MediaStream::frame_for_time.
+        let time = frame as f32 / fps - self.from_sec;
+        (time >= 0.).then(|| (time * fps).round() as u64)
+    }
+}
+
 /// Active sequential decoders for every video clip and image frame sequence in [`Assets`].
 #[derive(Debug)]
 pub struct DynamicStageMedia {
@@ -500,9 +509,65 @@ impl Assets {
     ///
     /// Returns [`StageError::Media`] if spawning `ffmpeg` fails.
     pub fn open_dynamic_streams(&self, stage_fps: f32) -> Result<DynamicStageMedia, StageError> {
+        self.streams(stage_fps, |_| Some(Selection::All))
+    }
+
+    /// Stream a contiguous export range, keeping the stage clock absolute.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError::Media`] if spawning `ffmpeg` fails.
+    pub fn open_range_streams(
+        &self,
+        stage_fps: f32,
+        frames: std::ops::Range<u32>,
+    ) -> Result<DynamicStageMedia, StageError> {
+        let start = frames.start;
+        let end = frames.last();
+        self.streams(stage_fps, |slot| {
+            let last = slot.local_frame(end?, stage_fps)?;
+            let first = slot.local_frame(start, stage_fps).unwrap_or_default();
+            Some(if first == 0 || last >= i64::MAX as u64 {
+                Selection::All
+            } else {
+                Selection::Range(first..last + 1)
+            })
+        })
+    }
+
+    /// Stream contact sheet samples, skipping RGBA conversion between samples where possible.
+    /// Advance the returned streams in chronological order, at the same frames used here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError::Media`] if spawning `ffmpeg` fails.
+    pub fn open_review_streams(
+        &self,
+        stage_fps: f32,
+        frames: &[u32],
+    ) -> Result<DynamicStageMedia, StageError> {
+        self.streams(stage_fps, |slot| {
+            let mut indices: Vec<_> = frames
+                .iter()
+                .filter_map(|&f| slot.local_frame(f, stage_fps))
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            (!indices.is_empty()).then_some(Selection::Samples(indices))
+        })
+    }
+
+    fn streams(
+        &self,
+        stage_fps: f32,
+        select: impl Fn(&DynamicImageSlot) -> Option<Selection>,
+    ) -> Result<DynamicStageMedia, StageError> {
         let mut streams = Vec::with_capacity(self.dynamic.len());
         for slot in &self.dynamic {
-            let stream = slot.media.open_stream(stage_fps)?;
+            let Some(selection) = select(slot) else {
+                continue;
+            };
+            let stream = slot.media.stream(stage_fps, selection)?;
             streams.push((slot.image_index, slot.from_sec, stream));
         }
         Ok(DynamicStageMedia { streams })

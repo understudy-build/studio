@@ -138,7 +138,7 @@ async function call(params, ctx) {
     const content = [{ type: 'text', text }]
     if (img) {
       const path = join(temp, 'inline.png')
-      run('ffmpeg', [
+      await run('ffmpeg', [
         '-v',
         'error',
         '-i',

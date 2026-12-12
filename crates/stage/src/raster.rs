@@ -1,7 +1,7 @@
 //! Turns image and SVG files into RGBA pixels, with one font database shared by every SVG.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use image::RgbaImage;
 use resvg::{tiny_skia, usvg};
@@ -11,14 +11,25 @@ use crate::StageError;
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub(crate) struct Raster {
-    fontdb: Arc<usvg::fontdb::Database>,
+    fontdb: OnceLock<Arc<usvg::fontdb::Database>>,
+}
+
+fn system_fonts() -> usvg::fontdb::Database {
+    let mut db = usvg::fontdb::Database::new();
+    db.load_system_fonts();
+    db
 }
 
 impl Raster {
     /// System fonts plus `fonts` (TTF or OTF files), resolved against `base`.
     pub(crate) fn new(base: &Path, fonts: &[PathBuf]) -> Result<Self, StageError> {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
+        if fonts.is_empty() {
+            return Ok(Self {
+                fontdb: OnceLock::new(),
+            });
+        }
+        // Explicit font files must exist even if no text uses them.
+        let mut db = system_fonts();
         for font in fonts {
             let path = base.join(font);
             db.load_font_file(&path).map_err(|e| StageError::Texture {
@@ -27,7 +38,7 @@ impl Raster {
             })?;
         }
         Ok(Self {
-            fontdb: Arc::new(db),
+            fontdb: OnceLock::from(Arc::new(db)),
         })
     }
 
@@ -63,11 +74,12 @@ impl Raster {
     }
 
     fn parse(&self, svg: &str, resources: Option<&Path>) -> Result<usvg::Tree, BoxError> {
-        let options = usvg::Options {
-            resources_dir: resources.map(Path::to_path_buf),
-            fontdb: Arc::clone(&self.fontdb),
-            ..Default::default()
-        };
+        let mut options = usvg::Options::default();
+        // Only generated paths and shapes omit resources. Text and external SVGs need fonts.
+        if let Some(dir) = resources {
+            options.resources_dir = Some(dir.to_path_buf());
+            options.fontdb = Arc::clone(self.fontdb.get_or_init(|| Arc::new(system_fonts())));
+        }
         Ok(usvg::Tree::from_str(svg, &options)?)
     }
 

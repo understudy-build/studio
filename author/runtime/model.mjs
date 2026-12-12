@@ -1,10 +1,13 @@
 // A small OBJ turntable renderer. Resolve one mesh and its lighting before the stage camera
 // samples the resulting RGBA stream. No MTL, scripts or external file references are opened.
+import { availableParallelism } from 'node:os'
+import { on } from 'node:events'
+import { Worker, workerData, parentPort } from 'node:worker_threads'
 import { spawn } from 'node:child_process'
 import { pipeline } from 'node:stream/promises'
-import { existsSync, mkdtempSync, readFileSync, rmSync, renameSync, statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { check, hash, frameCount, digest, atomic } from './files.mjs'
+import { check, hash, frameCount, cachedFile } from './files.mjs'
 const sub = ([a, b, c], [x, y, z]) => [a - x, b - y, c - z]
 const cross = ([a, b, c], [x, y, z]) => [b * z - c * y, c * x - a * z, a * y - b * x]
 const unit = (xyz) => {
@@ -138,54 +141,177 @@ function light(n, mat) {
 }
 
 // Interpolate radiance in perspective, comparing reciprocal depths per pixel.
-function triangle(vertices, { color, depth, size }) {
-  const [a, b, c] = vertices
-  const det = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y)
+function triangle(face, target) {
+  const { color, depth, size, points, normals } = target
+  const [p, q, r] = face.tri
+  const a = points[p.v],
+    b = points[q.v],
+    c = points[r.v]
+  const ux = b.y - c.y,
+    uy = c.x - b.x
+  const vx = c.y - a.y,
+    vy = a.x - c.x
+  const det = ux * (a.x - c.x) + uy * (a.y - c.y)
   if (Math.abs(det) < 1e-8) return
   const minX = Math.max(0, Math.ceil(Math.min(a.x, b.x, c.x))),
     maxX = Math.min(size - 1, Math.floor(Math.max(a.x, b.x, c.x)))
   const minY = Math.max(0, Math.ceil(Math.min(a.y, b.y, c.y))),
     maxY = Math.min(size - 1, Math.floor(Math.max(a.y, b.y, c.y)))
-  for (let y = minY; y <= maxY; y++)
-    for (let x = minX; x <= maxX; x++) {
-      const u = ((b.y - c.y) * (x - c.x) + (c.x - b.x) * (y - c.y)) / det
-      const v = ((c.y - a.y) * (x - c.x) + (a.x - c.x) * (y - c.y)) / det
+  if (minX > maxX || minY > maxY) return
+
+  // With one face normal every pixel has the same lighting. Quantize once, except for
+  // values that could round differently after floating point interpolation.
+  const rgbA = light(normals[p.normal], face.paint)
+  const flat =
+    p.normal === q.normal &&
+    q.normal === r.normal &&
+    rgbA.every((x) => Math.abs(x - Math.round(x)) < 0.5 - 1e-9)
+  const rgbB = flat ? rgbA : light(normals[q.normal], face.paint)
+  const rgbC = flat ? rgbA : light(normals[r.normal], face.paint)
+  const red = Math.round(rgbA[0]),
+    green = Math.round(rgbA[1]),
+    blue = Math.round(rgbA[2])
+  // A diagonal sliver can fill almost none of its bounding box. Restrict each scanline
+  // to the span between its three edge planes. Exact coverage is still evaluated below.
+  const tolerance = 1e-7
+  const edges =
+    maxX - minX > 16 && maxY - minY > 4
+      ? [
+          [ux, uy, 0],
+          [vx, vy, 0],
+          [-ux - vx, -uy - vy, det],
+        ]
+          .filter(([x]) => Math.abs(x) > tolerance)
+          .map(([x, y, d]) => ({ x, y, d: d + det * tolerance, left: x * det > 0 }))
+      : []
+  for (let y = minY; y <= maxY; y++) {
+    let left = minX,
+      rightmost = maxX
+    for (const edge of edges) {
+      const crossing = c.x - (edge.y * (y - c.y) + edge.d) / edge.x
+      if (edge.left) left = Math.max(left, Math.floor(crossing))
+      else rightmost = Math.min(rightmost, Math.ceil(crossing))
+    }
+    const rowU = uy * (y - c.y),
+      rowV = vy * (y - c.y)
+    for (let x = left; x <= rightmost; x++) {
+      const u = (ux * (x - c.x) + rowU) / det
+      const v = (vx * (x - c.x) + rowV) / det
       const w = 1 - u - v
-      if (Math.min(u, v, w) < -1e-7) continue
+      if (Math.min(u, v, w) < -tolerance) continue
       const invZ = u * a.z + v * b.z + w * c.z,
         index = y * size + x
       if (invZ <= depth[index]) continue
       depth[index] = invZ
       const start = index * 4
-      for (let i = 0; i < 3; i++)
-        color[start + i] = Math.round(
-          (u * a.rgb[i] * a.z + v * b.rgb[i] * b.z + w * c.rgb[i] * c.z) / invZ,
-        )
+      if (flat) {
+        color[start] = red
+        color[start + 1] = green
+        color[start + 2] = blue
+      } else {
+        for (let i = 0; i < 3; i++)
+          color[start + i] = Math.round(
+            (u * rgbA[i] * a.z + v * rgbB[i] * b.z + w * rgbC[i] * c.z) / invZ,
+          )
+      }
       color[start + 3] = 255
     }
+  }
 }
-function angle(value, f) {
+function angles(value) {
   check(!Array.isArray(value) || value.length === 2, 'Model angles require two endpoints')
   const [a, b] = Array.isArray(value) ? value : [value, value]
   check(Number.isFinite(a) && Number.isFinite(b), 'Model angles must be degrees or [from,to] pairs')
-  return ((a + (b - a) * f) * Math.PI) / 180
+  return [a, b]
 }
-function raster(mesh, { model, size, t }) {
-  const rotatePoint = rotate(angle(model.yaw ?? [-24, 26], t), angle(model.pitch ?? 18, t))
+function raster(mesh, { yaw, pitch, size, frames, index }) {
+  const t = index / Math.max(1, frames - 1)
+  const angle = ([a, b]) => ((a + (b - a) * t) * Math.PI) / 180
+  const rotatePoint = rotate(angle(yaw), angle(pitch))
   const points = mesh.points.map((p) => {
     const [x, y, z] = rotatePoint(p),
       invZ = 1 / (5 - z)
     return { x: size * (0.5 + 2.32 * x * invZ) - 0.5, y: size * (0.5 - 2.32 * y * invZ) - 0.5, z: invZ }
   })
-  const ns = mesh.normals.map(rotatePoint)
-  const target = { depth: new Float32Array(size * size), color: Buffer.alloc(size * size * 4), size }
-  for (const face of mesh.faces) {
-    const tri = face.tri.map((p) => ({ ...points[p.v], rgb: light(ns[p.normal], face.paint) }))
-    triangle(tri, target)
+  const target = {
+    depth: new Float32Array(size * size),
+    color: Buffer.alloc(size * size * 4),
+    size,
+    points,
+    normals: mesh.normals.map(rotatePoint),
   }
+  for (const face of mesh.faces) triangle(face, target)
   return target.color
 }
-async function bake(entry, { stage, cache }) {
+
+// Each worker owns a complete frame. Transfer its pixels directly, then schedule its
+// next job only as the encoder consumes the previous one. No unbounded reorder queue.
+if (parentPort && workerData?.job === 'studio:turntable') {
+  const { mesh, settings } = workerData
+  parentPort.on('message', (index) => {
+    const pixels = raster(mesh, { ...settings, index })
+    parentPort.postMessage(pixels, [pixels.buffer])
+  })
+}
+async function* pixels(mesh, settings) {
+  const { size, from, to } = settings
+  // Small jobs take less time than starting workers. Avoid cloning large geometry.
+  const count = Math.min(4, availableParallelism() - 2)
+  if (
+    to - from < 8 ||
+    size * size * (to - from) < 16e6 ||
+    count < 2 ||
+    mesh.faces.length + mesh.points.length + mesh.normals.length > 100000
+  ) {
+    for (let i = from; i < to; i++) yield raster(mesh, { ...settings, index: i })
+    return
+  }
+  const pool = []
+  try {
+    for (let i = 0; i < count; i++) {
+      const worker = new Worker(new URL(import.meta.url), {
+        workerData: { job: 'studio:turntable', mesh, settings },
+      })
+      const messages = on(worker, 'message')
+      pool.push({ worker, messages })
+      worker.postMessage(from + i)
+    }
+    for (let i = from; i < to; i++) {
+      const { worker, messages } = pool[(i - from) % count]
+      const {
+        value: [data],
+      } = await messages.next()
+      if (i + count < to) worker.postMessage(i + count)
+      yield data
+    }
+  } finally {
+    await Promise.all(pool.map(({ worker }) => worker.terminate()))
+  }
+}
+
+// The native video sampler rounds scene-local time to the nearest frame in f32.
+// Edits and media seeks still go through FFmpeg so their trim and loop semantics stay intact.
+function samples(entry, { stage, frame, metadata, frames, range }) {
+  const all = { from: 0, to: frames }
+  if (entry.edit !== undefined || entry.start_sec || frames === 1) return all
+  // Keep a video for inspection so the model still counts as dynamic media.
+  if (metadata) return { from: 0, to: 1 }
+  if (!Number.isFinite(entry.from ?? 0) || entry.from < 0) return all
+  const start = Math.fround(entry.from ?? 0)
+  function index(n) {
+    const time = Math.fround(n / stage.fps)
+    const local = Math.max(0, Math.fround(time - start))
+    return Math.min(frames - 1, Math.round(Math.fround(local * stage.fps)))
+  }
+  if (frame != null) {
+    const from = index(frame)
+    return { from, to: from + 1, still: true }
+  }
+  if (range) return { from: index(range.from), to: index(range.to - 1) + 1 }
+  return all
+}
+
+async function bake(entry, { stage, cache, frame, metadata, range }) {
   const model = entry.model ?? {}
   check(
     typeof model === 'object' &&
@@ -201,72 +327,73 @@ async function bake(entry, { stage, cache }) {
   check(statSync(entry.src).size <= 24 * 1024 * 1024, 'OBJ exceeds 24 MiB')
   const data = readFileSync(entry.src, 'utf8')
   const frames = Array.isArray(model.yaw ?? []) || Array.isArray(model.pitch) ? frameCount(stage) : 1
-  const key = hash(JSON.stringify(['mesh2', model, frames, stage.fps, hash(data)]))
-  const file = join(cache, key + '.mkv')
-  const stamp = file + '.sha256'
-  if (existsSync(file) && existsSync(stamp) && readFileSync(stamp, 'utf8') === (await digest(file)))
-    return file
-  const mesh = parse(data, model)
-  check(
-    size * size * frames <= 4e9 && mesh.faces.length * frames < 8e7,
-    'Reduce model resolution, complexity or duration',
-  )
-  const scratch = mkdtempSync(join(cache, 'obj-'))
-  const target = join(scratch, 'turn.mkv')
-  const ff = spawn(
-    'ffmpeg',
-    [
-      '-v',
-      'error',
-      '-nostdin',
-      '-f',
-      'rawvideo',
-      '-pix_fmt',
-      'rgba',
-      '-s',
-      size + 'x' + size,
-      '-framerate',
-      String(stage.fps),
-      '-i',
-      'pipe:0',
-      '-c:v',
-      'ffv1',
-      '-pix_fmt',
-      'bgra',
-      target,
-    ],
-    { stdio: ['pipe', 'ignore', 'pipe'] },
-  )
-  let error = ''
-  const closed = new Promise((resolve) => {
-    ff.on('error', (e) => {
-      error = e.message
-      resolve(1)
+  const { from, to, still } = samples(entry, { stage, frame, metadata, frames, range })
+  const identity = ['mesh2', model, frames, stage.fps, hash(data)]
+  if (from !== 0 || to !== frames) identity.push(from, to)
+  const key = hash(JSON.stringify(identity))
+  const ext = still ? '.png' : '.mkv'
+  const file = join(cache, key + ext)
+  await cachedFile(file, async (target) => {
+    const mesh = parse(data, model)
+    check(
+      size * size * frames <= 4e9 && mesh.faces.length * frames < 8e7,
+      'Reduce model resolution, complexity or duration',
+    )
+    const yaw = angles(model.yaw ?? [-24, 26]),
+      pitch = angles(model.pitch ?? 18)
+    // The native sampler applies an fps filter. Hold the first selected picture back to
+    // time zero, then retain absolute PTS so seeking to frame N still yields frame N.
+    const timing =
+      from && !still ? ['-vf', `setpts='if(eq(N,0),0,N+${from})'`, '-fps_mode', 'passthrough'] : []
+    const ff = spawn(
+      'ffmpeg',
+      [
+        '-v',
+        'error',
+        '-nostdin',
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'rgba',
+        '-s',
+        size + 'x' + size,
+        '-framerate',
+        String(stage.fps),
+        '-i',
+        'pipe:0',
+        ...timing,
+        ...(still
+          ? ['-c:v', 'png', '-compression_level', '1', '-frames:v', '1']
+          : ['-c:v', 'ffv1', '-pix_fmt', 'bgra']),
+        target,
+      ],
+      { stdio: ['pipe', 'ignore', 'pipe'] },
+    )
+    let error = ''
+    const closed = new Promise((resolve) => {
+      ff.on('error', (e) => {
+        error = e.message
+        resolve(1)
+      })
+      ff.on('close', (code) => resolve(code))
     })
-    ff.on('close', (code) => resolve(code))
+    ff.stderr.on('data', (data) => {
+      error += data
+    })
+    try {
+      await pipeline(pixels(mesh, { yaw, pitch, size, frames, from, to }), ff.stdin)
+      check((await closed) === 0, 'Model encoder failed: ' + error)
+    } finally {
+      if (ff.exitCode === null) ff.kill()
+    }
   })
-  ff.stderr.on('data', (data) => {
-    error += data
-  })
-  function* pixels() {
-    for (let i = 0; i < frames; i++) yield raster(mesh, { model, size, t: i / Math.max(1, frames - 1) })
-  }
-  try {
-    await pipeline(pixels(), ff.stdin)
-    check((await closed) === 0, 'Model encoder failed: ' + error)
-    atomic(stamp, await digest(target))
-    renameSync(target, file)
-    return file
-  } finally {
-    if (ff.exitCode === null) ff.kill()
-    rmSync(scratch, { force: true, recursive: true })
-  }
+  return file
 }
-export async function models(stage, cache) {
+export async function models(stage, options) {
   const textures = stage.surfaces.flatMap((s) => s.textures ?? [])
   for (const texture of textures) {
     if (!texture.model && !texture.src.toLowerCase().endsWith('.obj')) continue
-    texture.src = await bake(texture, { stage, cache })
+    texture.src = await bake(texture, { stage, ...options })
     delete texture.model
   }
 }

@@ -3,7 +3,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -39,7 +39,7 @@ async function probe(path) {
     '-protocol_whitelist',
     'file',
     '-show_entries',
-    'stream=codec_type,codec_name,width,height,avg_frame_rate,time_base,nb_frames,duration,sample_rate,channels,pix_fmt:format=duration',
+    'stream=codec_type,codec_name,width,height,avg_frame_rate,has_b_frames,time_base,nb_frames,duration,sample_rate,channels,pix_fmt:format=duration',
     '-of',
     'json',
     path,
@@ -76,11 +76,11 @@ async function atomic(path, build) {
 
 async function checksum(path) {
   const hash = createHash('sha256')
-  for await (const data of createReadStream(path)) hash.update(data)
+  for await (const data of createReadStream(path, { highWaterMark: 1024 * 1024 })) hash.update(data)
   return hash.digest('hex')
 }
 
-async function materialize({ cache, files = [], key, ext }, build) {
+async function cachedMedia({ cache, files = [], key, ext }, build) {
   const hash = createHash('sha256').update(JSON.stringify(['media-v1', key]))
   for (const file of files) {
     if (!(await stat(file)).isFile()) fail(`expected a media file: ${file}`)
@@ -89,14 +89,18 @@ async function materialize({ cache, files = [], key, ext }, build) {
   const path = resolve(cache, 'media', hash.digest('hex') + '.' + ext)
   const receipt = path + '.sha256'
   try {
-    if ((await readFile(receipt, 'utf8')) === (await checksum(path))) return path
+    if ((await readFile(receipt, 'utf8')) === (await checksum(path))) return { path, cached: true }
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
   }
   await atomic(path, build)
   const digest = await checksum(path)
   await atomic(receipt, (file) => writeFile(file, digest))
-  return path
+  return { path, cached: false }
+}
+
+async function materialize(options, build) {
+  return (await cachedMedia(options, build)).path
 }
 
 function speedOf(value = 1) {
@@ -435,7 +439,7 @@ function audioGraph(events, { mix, length }) {
     if (clip.loop) inputs.push('-stream_loop', '-1')
     inputs.push(...localInput(clip.src))
     labels[bus].push(`[c${i}]`)
-    chains.push(`[${i + 1}:a:0]${clipFilters(clip, window)}[c${i}]`)
+    chains.push(`[${i}:a:0]${clipFilters(clip, window)}[c${i}]`)
   })
   const buses = BUS.filter((bus) => labels[bus].length)
   for (const bus of buses) {
@@ -467,13 +471,18 @@ async function partList(film, parts) {
     fail('expected one silent video per scene')
   const fps = number(film.fps, { name: 'fps', min: 1, max: 240 })
   let frames = 0,
+    delay = 0,
     format
-  const windows = [],
-    entries = []
+  const entries = []
+  const info = new Map()
+  const unique = [...new Set(parts)]
+  for (let i = 0; i < unique.length; i += 4) {
+    await Promise.all(unique.slice(i, i + 4).map(async (path) => info.set(path, await probe(path))))
+  }
   for (const [index, path] of parts.entries()) {
-    const { stage, name } = film.scenes[index]
-    const length = frameCount(stage, fps)
-    const { video, audio } = await probe(path)
+    const { stage, name, range } = film.scenes[index]
+    const length = range ? range.to - range.from : frameCount(stage, fps)
+    const { video, audio } = info.get(path)
     const frameRate = video?.avg_frame_rate?.split('/').map(Number) ?? []
     if (
       !video ||
@@ -492,18 +501,16 @@ async function partList(film, parts) {
     if (format && encoding !== format)
       fail(`${name} has a different size, pixel format or time base from earlier scenes`)
     format = encoding
-    windows.push({
-      clips: stage.audio ?? [],
-      start: samples(frames / fps),
-      end: samples((frames + length) / fps),
-      name,
-    })
     // The concat demuxer treats a newline as a new directive. source() rejects it.
     entries.push("file '" + path.replaceAll("'", "'\\''") + "'")
+    // Container durations may be rounded to milliseconds. Tell concat the
+    // exact cut and keep one decode clock across short and long GOPs.
+    entries.push('duration ' + (length / fps).toFixed(9))
+    delay = Math.max(delay, video.has_b_frames ?? 0)
     frames += length
   }
   number(frames / fps, { name: 'film duration' })
-  return { frames, windows, list: entries.join('\n') + '\n' }
+  return { frames, delay, list: entries.join('\n') + '\n' }
 }
 
 async function cues(windows, { base, cache, output }) {
@@ -542,52 +549,90 @@ async function cues(windows, { base, cache, output }) {
   return events
 }
 
-// Offset affects the global score only. Local cues always start at their scene's first sample.
-export async function finish(film, { base, cache, parts, output, offset = 0 }) {
+// Keep the full scene clock through fades, ducking and normalization. A range
+// cuts the mastered track, so the sound at an edit matches the surrounding film.
+export async function mixdown(film, { base, cache, output, offset = 0, tool }) {
   number(offset, { name: 'offset' })
   const mix = film.mix === undefined ? {} : film.mix
   validateMix(mix)
+  const fps = number(film.fps, { name: 'fps', min: 1, max: 240 })
+  let frames = 0
+  const windows = film.scenes.map(({ stage, name }) => {
+    const start = samples(frames / fps)
+    frames += frameCount(stage, fps)
+    return { clips: stage.audio ?? [], start, end: samples(frames / fps), name }
+  })
+  const length = samples(number(frames / fps, { name: 'film duration' }))
+  windows.unshift({ clips: film.audio ?? [], start: -samples(offset), end: length })
+  const events = await cues(windows, { base, cache, output: source(output, base) })
+  if (!events.length) return null
+  const { inputs, graph } = audioGraph(events, { mix, length })
+  const files = [...new Set(events.map(({ clip }) => clip.src))]
+  // Keep clip order and loop semantics but allow assets to move between projects.
+  const sourceIds = new Map(files.map((file, i) => [file, i]))
+  const order = events.map(({ clip }) => [sourceIds.get(clip.src), clip.loop ?? false])
+  const key = ['mix', tool, graph, order]
+  const track = await cachedMedia({ cache, key, files, ext: 'm4a' }, async (file) => {
+    await ffmpeg([
+      ...inputs,
+      '-filter_complex',
+      graph,
+      '-map',
+      '[sound]',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      file,
+    ])
+  })
+  return { ...track, frames }
+}
+
+export async function finish(film, options) {
+  const { base, parts, output } = options
   const target = source(output, base)
   if (!/\.mp4$/i.test(target)) fail('film output must be an MP4')
   const paths = parts.map((path) => source(path, base))
   if (paths.includes(target)) fail('refusing to overwrite a source scene')
-  const { frames, windows, list } = await partList(film, paths)
+  const { frames, delay, list } = await partList(film, paths)
   const duration_sec = frames / film.fps
-  const length = samples(duration_sec)
-  windows.unshift({ clips: film.audio ?? [], start: -samples(offset), end: length })
-  const events = await cues(windows, { base, cache, output: target })
-  const audio = events.length > 0
+  const score = options.score === undefined ? await mixdown(film, options) : options.score
   await atomic(target, async (file) => {
-    const manifest = join(dirname(file), 'parts.ffconcat')
-    await writeFile(manifest, list)
-    const args = ['-f', 'concat', '-safe', '0', ...localInput(manifest)]
-    if (audio) {
-      const { inputs, graph } = audioGraph(events, { mix, length })
-      args.push(
-        ...inputs,
-        '-filter_complex',
-        graph,
-        '-map',
-        '0:v:0',
-        '-map',
-        '[sound]',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '192k',
-      )
-    } else args.push('-map', '0:v:0')
-    await ffmpeg([...args, '-c:v', 'copy', '-movflags', '+faststart', file])
+    if (!score && paths.length === 1) {
+      await copyFile(paths[0], file)
+    } else {
+      const manifest = join(dirname(file), 'parts.ffconcat')
+      await writeFile(manifest, list)
+      const args = ['-f', 'concat', '-safe', '0', ...localInput(manifest)]
+      if (score) args.push(...localInput(score.path))
+      args.push('-map', '0:v:0', '-c:v', 'copy')
+      if (paths.length > 1 && delay) {
+        // A two-frame shot can have no reordered frames even when its H.264
+        // profile allows B-frames. A jump in DTS stretches the preceding frame.
+        args.push('-bsf:v', `setts=pts=PTS:dts=(N-${delay})/(${film.fps}*TB)`)
+      }
+      if (score) {
+        args.push('-map', '1:a:0')
+        if (frames === score.frames) args.push('-c:a', 'copy')
+        else {
+          const start = film.scenes[0].range?.from ?? 0
+          const trim = `atrim=start_sample=${samples(start / film.fps)}:end_sample=${samples((start + frames) / film.fps)}`
+          args.push('-af', trim + ',asetpts=PTS-STARTPTS', '-c:a', 'aac', '-b:a', '192k')
+        }
+      }
+      await ffmpeg([...args, '-movflags', '+faststart', file])
+    }
     const check = await probe(file)
     if (
       Number(check.video?.nb_frames) !== frames ||
       Math.abs(check.duration - duration_sec) > 0.01 ||
-      (audio && (!check.audio || Math.abs(Number(check.audio.duration) - duration_sec) > 0.01))
+      (score && (!check.audio || Math.abs(Number(check.audio.duration) - duration_sec) > 0.01))
     ) {
       fail(`muxed duration differs from ${frames} frames at ${film.fps} fps`)
     }
   })
-  return { output: target, frames, duration_sec, audio }
+  return { output: target, frames, duration_sec, audio: !!score }
 }
 
 // Analyze the encoded mix. Silence and filtered RMS are independent of LUFS gating.

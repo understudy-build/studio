@@ -125,11 +125,13 @@ struct FfprobeStream {
     r_frame_rate: Option<String>,
     duration: Option<String>,
     codec_name: Option<String>,
+    start_time: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
+    start_time: Option<String>,
 }
 
 /// Probes a video file's dimensions, frame rate, codec, and duration via `ffprobe`.
@@ -139,6 +141,10 @@ struct FfprobeFormat {
 /// Returns [`MediaError`] if `ffprobe` cannot be executed, returns non-zero, or yields invalid
 /// stream metadata.
 pub fn probe_video(path: &Path) -> Result<VideoInfo, MediaError> {
+    Ok(probe(path)?.0)
+}
+
+fn probe(path: &Path) -> Result<(VideoInfo, bool), MediaError> {
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -146,9 +152,9 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo, MediaError> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,duration,codec_name",
+            "stream=width,height,r_frame_rate,duration,codec_name,start_time",
             "-show_entries",
-            "format=duration",
+            "format=duration,start_time",
             "-of",
             "json",
         ])
@@ -189,13 +195,19 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo, MediaError> {
         .or(parsed.format.duration.as_deref())
         .and_then(|s| s.parse::<f32>().ok())
         .filter(|d| d.is_finite() && *d > 0.0);
-    Ok(VideoInfo {
-        width: stream.width,
-        height: stream.height,
-        fps,
-        duration_sec,
-        codec: stream.codec_name.clone().unwrap_or_default(),
-    })
+    let starts_at_zero = [&stream.start_time, &parsed.format.start_time]
+        .iter()
+        .all(|time| time.as_deref().and_then(|s| s.parse::<f64>().ok()) == Some(0.));
+    Ok((
+        VideoInfo {
+            width: stream.width,
+            height: stream.height,
+            fps,
+            duration_sec,
+            codec: stream.codec_name.clone().unwrap_or_default(),
+        },
+        starts_at_zero,
+    ))
 }
 
 fn parse_ratio(s: &str) -> Option<f32> {
@@ -336,6 +348,7 @@ fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
 
 #[derive(Debug, Clone)]
 struct Video {
+    starts_at_zero: bool,
     path: PathBuf,
     codec: String,
     timeline_fps: f32,
@@ -360,6 +373,51 @@ pub struct DynamicMedia {
     kind: DynamicSourceKind,
 }
 
+pub(crate) enum Selection {
+    All,
+    Range(std::ops::Range<u64>),
+    Samples(Vec<u64>),
+}
+
+impl Selection {
+    fn open(self, mut cmd: Command, fps: f32) -> Result<StreamInner, MediaError> {
+        let mut filter = format!("fps={fps:.6}");
+        // Preserve the last frame for holds. Select after resampling and before the
+        // RGBA conversion. Passthrough keeps ffmpeg from filling the gaps back in.
+        let (next_frame, samples) = match self {
+            Self::All => (0, None),
+            Self::Range(range) => {
+                let (start, end) = (range.start, range.end);
+                filter = format!(
+                    "{filter},tpad=stop_mode=clone:stop=-1,trim=start_frame={start}:end_frame={end}"
+                );
+                cmd.args(["-fps_mode", "passthrough"]);
+                (start, None)
+            }
+            Self::Samples(frames) => {
+                let selection = frames
+                    .iter()
+                    .map(|n| format!("eq(n,{n})"))
+                    .collect::<Vec<_>>()
+                    .join("+");
+                let end = frames.last().copied().unwrap_or_default().saturating_add(1);
+                filter = format!(
+                    "{filter},tpad=stop_mode=clone:stop=-1,trim=end_frame={end},select='{selection}'"
+                );
+                cmd.args(["-fps_mode", "passthrough"]);
+                (0, Some(frames))
+            }
+        };
+        cmd.args(["-vf", &filter]);
+        Ok(StreamInner::Video {
+            reader: spawn_video_reader(cmd)?,
+            eof: false,
+            next_frame,
+            samples,
+        })
+    }
+}
+
 impl DynamicMedia {
     /// Probes a video file or image frame sequence at `path`.
     ///
@@ -371,7 +429,7 @@ impl DynamicMedia {
         let start_sec = options.start_sec.max(0.0);
         match classify_media_path(path) {
             MediaKind::Video => {
-                let info = probe_video(path)?;
+                let (info, starts_at_zero) = probe(path)?;
                 let fps = options.fps.unwrap_or(info.fps).max(1e-3);
                 Ok(Self {
                     width: info.width,
@@ -379,6 +437,7 @@ impl DynamicMedia {
                     fps,
                     start_sec,
                     kind: DynamicSourceKind::Video(Video {
+                        starts_at_zero,
                         path: path.to_path_buf(),
                         codec: info.codec,
                         duration_sec: info.duration_sec,
@@ -478,6 +537,14 @@ impl DynamicMedia {
     ///
     /// Returns [`MediaError`] if spawning `ffmpeg` fails.
     pub fn open_stream(&self, target_fps: f32) -> Result<MediaStream, MediaError> {
+        self.stream(target_fps, Selection::All)
+    }
+
+    pub(crate) fn stream(
+        &self,
+        target_fps: f32,
+        selection: Selection,
+    ) -> Result<MediaStream, MediaError> {
         let frame_bytes = (self.width as usize) * (self.height as usize) * 4;
         match &self.kind {
             DynamicSourceKind::Sequence(seq) => Ok(MediaStream {
@@ -493,21 +560,22 @@ impl DynamicMedia {
                 },
             }),
             DynamicSourceKind::Video(video) => {
-                let mut cmd = video.input(self.start_sec);
-                cmd.args(["-vf", &format!("fps={:.6}", target_fps.max(1e-3))]);
-                let reader = spawn_video_reader(cmd)?;
+                // On an offset or trimmed video, rawvideo's implicit frame sync can pad
+                // the leading timestamp. Keep the sequential decoder for those clips.
+                let selection = if video.starts_at_zero && self.start_sec == 0. {
+                    selection
+                } else {
+                    Selection::All
+                };
+                let fps = target_fps.max(1e-3);
                 Ok(MediaStream {
                     width: self.width,
                     height: self.height,
-                    fps: target_fps.max(1e-3),
+                    fps,
                     start_sec: self.start_sec,
                     buf: vec![0_u8; frame_bytes],
                     has_frame: false,
-                    inner: StreamInner::Video {
-                        reader,
-                        eof: false,
-                        frames_read: 0,
-                    },
+                    inner: selection.open(video.input(self.start_sec), fps)?,
                 })
             }
         }
@@ -558,7 +626,8 @@ enum StreamInner {
     Video {
         reader: VideoReader,
         eof: bool,
-        frames_read: u64,
+        next_frame: u64,
+        samples: Option<Vec<u64>>,
     },
     Sequence {
         seq: Sequence,
@@ -613,16 +682,25 @@ impl MediaStream {
             StreamInner::Video {
                 reader,
                 eof,
-                frames_read,
+                next_frame,
+                samples,
             } => {
                 if *eof {
                     return Ok(None);
                 }
                 let target_index = (local_time_sec * self.fps).round().max(0.0) as u64;
+                let target_index = if let Some(frames) = samples {
+                    frames
+                        .binary_search(&target_index)
+                        .map_err(|_insertion| MediaError::InvalidTime(local_time_sec))?
+                        as u64
+                } else {
+                    target_index
+                };
                 let mut updated = false;
-                while *frames_read <= target_index {
+                while *next_frame <= target_index {
                     if read_exact_or_eof(&mut reader.stdout, &mut self.buf)? {
-                        *frames_read += 1;
+                        *next_frame += 1;
                         self.has_frame = true;
                         updated = true;
                     } else {
@@ -931,6 +1009,42 @@ mod tests {
         assert!(decoded >= 8, "expected at least 8 frames, got {decoded}");
         assert!(saw_red && saw_blue, "expected red then blue frames");
 
+        assert_review_frames(&mp4);
         drop(fs::remove_dir_all(&dir));
+    }
+
+    fn assert_review_frames(mp4: &Path) {
+        // A sparse sheet must show exactly what the render showed, even across a rate
+        // conversion, a trim, a loop boundary and a hold past the last presentation timestamp.
+        for (looping, start_sec) in [(false, 0.), (true, 0.), (false, 0.15)] {
+            let clip = DynamicMedia::open(
+                mp4,
+                MediaOptions {
+                    looping,
+                    start_sec,
+                    fps: None,
+                },
+                24.,
+            )
+            .unwrap();
+            let frames = vec![0, 3, 7, 8, 9, 10, 15, 23, 40];
+            let mut reference = clip.open_stream(24.).unwrap();
+            let mut sampled = clip
+                .stream(24., Selection::Samples(frames.clone()))
+                .unwrap();
+            let mut last = Vec::new();
+            let mut displayed = Vec::new();
+            for frame in frames {
+                let time = frame as f32 / 24.;
+                if let Some(rgba) = reference.frame_for_time(time).unwrap() {
+                    last = rgba.to_vec();
+                }
+                if let Some(rgba) = sampled.frame_for_time(time).unwrap() {
+                    displayed = rgba.to_vec();
+                }
+                assert!(displayed == last, "sample disagrees at frame {frame}");
+                assert!(sampled.frame_for_time(time).unwrap().is_none());
+            }
+        }
     }
 }

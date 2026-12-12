@@ -1300,7 +1300,7 @@ fn write_scene_uniforms_to(
     queue.write_buffer(scene_ubuf, 0, bytemuck::bytes_of(&scene_u));
     FrameInfo {
         frame_index: cam.frame_index,
-        max_blur_px,
+        depth_of_field: coc_scale != 0.0,
     }
 }
 

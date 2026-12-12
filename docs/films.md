@@ -76,9 +76,9 @@ studio export kinetic.ts --aspect portrait --preset social -o vertical.mp4 --str
 studio sound vertical.mp4 --json
 ```
 
-Draft uses a fast encode and scales down to an encoder-compatible size when possible. Export uses full dimensions. The x264 CRF is 16 by default, 14 for `master`, 19 for `social` and 21 for `share`. The presets control compression. Choose an aspect separately. A short excerpt renders only intersecting scenes, then trims the joined picture and mix to exact frame bounds. Global audio follows the offset. Scene cues stop at the cut.
+Draft uses a fast encode and scales down to an encoder-compatible size when possible. Export uses full dimensions. The x264 CRF is 16 by default, 14 for `master`, 19 for `social` and 21 for `share`. The presets control compression. Choose an aspect separately. An excerpt renders the requested frames on the original scene clock. A draft can also trim a cached scene. A full-resolution export always uses the source or a matching export. Global audio follows the offset. Scene cues stop at the cut.
 
-Studio stores reusable pictures and media intermediates in `.studio/` by the source. Set `STUDIO_CACHE` to place them elsewhere. A picture key includes visual inputs, settings, the binary and FFmpeg version. Each reuse checks the cached bytes. Audio edits remix the score without rendering unchanged pictures. Remove the cache between runs to reclaim disk space.
+Studio stores scene encodes, stills, comparison frames, soundtracks and media intermediates in `.studio/` beside the source. Set `STUDIO_CACHE` to use another directory. Each job hashes the source files and verifies cached bytes before reuse. Changing a bus gain reuses the scene encodes. Changing the camera reuses the mix when the timing stays fixed. Strict checks run even on a cache hit. [Measure a revision](performance.md) with two release builds or remove the cache between runs to reclaim disk space.
 
 `--strict` checks selected scenes before rendering and verifies encoded video and the presence of expected audio before replacing an MP4. A strict still checks the chosen scene. Run `qc --film` with the exact cut used for a full export. It checks frame size, timing and planned cuts, then measures sound. Expected sound must be present and end within 100 ms of the picture. It does not compare the video to a reference pixel by pixel.
 
@@ -100,13 +100,13 @@ camera.frame(part)
 hold(3)
 ```
 
-The CPU renderer fits the mesh to a unit sphere, interpolates angles in degrees, depth-tests triangles and caches a transparent FFV1 turntable for the stage. Use square plane dimensions. It accepts vertices, normals, triangles, convex polygons, negative indices and named materials. Texture maps, external MTL files, rigging and intersections with other stage objects are outside this renderer. The stage sees a single plane. Limit meshes to 24 MiB and 250,000 triangles, and choose a resolution from 64 to 2048. Long or complex shots also have a work limit.
+The CPU renderer fits the mesh to a unit sphere, interpolates angles in degrees and depth-tests triangles. A still needs only the requested angle. Movies cache transparent FFV1 frames, including just the selected interval for an excerpt. A media edit or a source offset can require the complete turntable. Use square plane dimensions. It accepts vertices, normals, triangles, convex polygons, negative indices and named materials. Texture maps, external MTL files, rigging and intersections with other stage objects are outside this renderer. The stage sees a single plane. Limit meshes to 24 MiB and 250,000 triangles, and choose a resolution from 64 to 2048. Long or complex shots also have a work limit.
 
 ## Automate the edit
 
 `studio capabilities --json` lists commands, flags, treatments and effects. `studio doctor --json` reports native and project readiness separately. Check the `projects` field before launching a film job. The default CLI binary embeds the runtime and starter files. No package install is required after building.
 
-Use `--json` for versioned project reports. Export and draft write one JSON object per line. Each `scene` event names the scene, frame count, cache status and key. A final `done` names the output and includes the strict QC report when requested. A failed operation returns nonzero. Read stderr for an `error` with a code, message and any diagnostic paths or choices. A failing strict review still writes its report to stdout.
+Use `--json` for versioned project reports. Export and draft write one JSON object per line. Each `scene` event gives the name, original frame count, cache status and key. For a partial scene, `range.from` and `range.to` give the inclusive start and exclusive end on the scene clock. The final `done` gives the output path and delivered frame count. Look for `score_cached` on movies with audio, `cached` on stills and `qc` on strict movie exports. A failed operation returns nonzero. Read stderr for an `error` with a code, message and any diagnostic paths or choices. A failing strict review still writes its report to stdout.
 
 For clients without a shell, launch `studio mcp --root /absolute/project` over standard input and output. Choose a directory of trusted local assets. By default film tools accept JSON. Add `--allow-scripts` only for code you trust to run with your user permissions. The root check limits direct file arguments and local asset paths. It does not sandbox scripts or media decoders.
 

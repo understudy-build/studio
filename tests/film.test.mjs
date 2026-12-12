@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { project } from './cli.mjs'
 
@@ -83,6 +83,139 @@ test('scene cache survives score changes and repairs corrupted entries before jo
   const end = run('render', 'film.json', '--scene', 'end', '--out', 'end.mp4')
   assert.equal(end.frames, 12)
   assert.equal(count('end.mp4'), 12)
+})
+
+test('a range renders on the original clock and reuses only the requested picture and score', (t) => {
+  const { cut, run, path, save, count, ffmpeg, rgb } = film(t)
+  cut.audio = [{ src: 'sfx:click', at: 0.5 }]
+  cut.scenes[0].stage.overlay = [
+    {
+      type: 'rect',
+      color: '#0000ff',
+      rect: [0, 0, 128, 128],
+      opacity: Array.from({ length: 12 }, (_, i) => (i >= 10 ? 1 : 0)),
+    },
+  ]
+  save()
+  const render = () => run('export', 'film.json', '--from', '9', '--to', '14', '-o', 'cut.mp4')
+  const cold = render()
+  assert.equal(cold.score_cached, false)
+  assert.deepEqual(
+    cold.scenes.map((s) => s.range),
+    [
+      { from: 9, to: 12 },
+      { from: 0, to: 2 },
+    ],
+  )
+  for (const scene of cold.scenes) {
+    assert.equal(count('.studio/' + scene.key + '.mp4'), scene.range.to - scene.range.from)
+  }
+  assert.equal(count('cut.mp4'), 5)
+  const pixels = rgb('cut.mp4')
+  assert.equal(pixels.length, 5 * 128 * 128 * 3)
+  const channel = (frame, i) => pixels[frame * 128 * 128 * 3 + 3 * (128 * 64 + 64) + i]
+  assert.ok(channel(0, 1) > 110 && channel(1, 2) > 200 && channel(3, 0) > 110)
+  const sound = () => ffmpeg('-i', 'cut.mp4', '-ac', '1', '-ar', '8000', '-f', 's16le', '-')
+  const audio = sound()
+  const peak = (start) =>
+    Math.max(...Array.from({ length: 200 }, (_, i) => Math.abs(audio.readInt16LE((start + i) * 2))))
+  assert.ok(peak(300) < 80 && peak(1000) > 500)
+  const again = render()
+  assert.equal(again.score_cached, true)
+  assert.ok(again.scenes.every((s) => s.cached))
+  assert.deepEqual(sound(), audio)
+  const full = run('export', 'film.json', '-o', 'all.mp4')
+  assert.ok(full.scenes.every((s) => !s.cached))
+  assert.equal(full.score_cached, true)
+  assert.equal(count('all.mp4'), 24)
+  const score = readdirSync(path('.studio/media')).find((file) => file.endsWith('.m4a'))
+  writeFileSync(path('.studio/media/' + score), 'damaged')
+  assert.equal(render().score_cached, false)
+  assert.deepEqual(sound(), audio)
+  cut.mix = { effects: 0 }
+  save()
+  const silent = render()
+  assert.equal(silent.score_cached, false)
+  assert.ok(silent.scenes.every((s) => s.cached))
+  assert.ok(sound().every((byte) => byte === 0))
+})
+
+test('warm stills and mixes follow edits to the source files in place', (t) => {
+  const { cut, run, save, path, ffmpeg, rgb, reject } = film(t)
+  const tone = (hz) =>
+    ffmpeg('-y', '-f', 'lavfi', '-i', 'sine=frequency=' + hz + ':duration=0.5', 'bed.wav')
+  const swatch = (color) =>
+    writeFileSync(
+      path('tile.svg'),
+      '<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg"><rect fill="' +
+        color +
+        '" width="128" height="128"/></svg>',
+    )
+  cut.scenes[0].stage.surfaces = [
+    { name: 'tile', position: [0, 0, 0], size: [3, 3], textures: [{ src: 'tile.svg' }] },
+  ]
+  cut.scenes[0].stage.audio = [{ src: 'bed.wav' }]
+  tone(400)
+  swatch('#ff0000')
+  save()
+  const still = () => run('export', 'film.json', '--mark', 'enter', '-o', 'here.png')
+  assert.equal(still().cached, false)
+  const red = rgb('here.png')
+  assert.equal(still().cached, true)
+  const png = readdirSync(path('.studio')).find((file) => file.endsWith('.png'))
+  writeFileSync(path('.studio/' + png), 'damaged')
+  assert.equal(still().cached, false)
+  assert.deepEqual(rgb('here.png'), red)
+  const draft = () => run('draft', 'film.json')
+  assert.equal(draft().score_cached, false)
+  swatch('#0000ff')
+  assert.equal(still().cached, false)
+  assert.notDeepEqual(rgb('here.png'), red)
+  const painted = draft()
+  assert.equal(painted.score_cached, true)
+  assert.deepEqual(
+    painted.scenes.map((s) => s.cached),
+    [false, true],
+  )
+  const movie = () => readFileSync(path('draft.mp4'))
+  const before = movie()
+  tone(800)
+  const changed = draft()
+  assert.equal(changed.score_cached, false)
+  assert.ok(changed.scenes.every((s) => s.cached))
+  assert.notDeepEqual(movie(), before)
+  const valid = movie()
+  cut.scenes[0].stage.audio[0].volume = -1
+  save()
+  reject('invalid_media', 'draft', 'film.json')
+  assert.deepEqual(movie(), valid)
+})
+
+test('QC measures a jump with unchanged mean luma and keeps sampling beyond the last sheet tile', (t) => {
+  const { run, ffmpeg, path, reject } = film(t)
+  const swap = (at) =>
+    ffmpeg(
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=black:s=128x128:r=24:d=1',
+      '-vf',
+      "drawbox=x=0:w=64:h=128:color=white:t=fill,hflip=enable='gte(n," + at + ")'",
+      '-c:v',
+      'libx264',
+      '-crf',
+      '0',
+      'swap.mp4',
+    )
+  const check = ['qc', 'swap.mp4', '--film', 'film.json', '--contact-sheet', 'tiles.png']
+  swap(12)
+  const result = run(...check)
+  assert.ok(existsSync(path('tiles.png')))
+  assert.equal(result.cuts[0].frame, 12)
+  assert.ok(result.cuts[0].diff_yavg > 200 && result.cuts[0].luma_step < 0.01)
+  swap(22)
+  reject('qc_failed', ...check)
 })
 
 test('an authored revision packs and moves without the authoring code, then detects tampering', (t) => {

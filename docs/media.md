@@ -21,7 +21,7 @@ studio sound target/stories/narrated.mp4 --json
 studio beats target/stories/tides.wav --json
 ```
 
-In the first export, check that the `horizon` and `reflection` scene events report `"cached":true` when their inputs and renderer are unchanged. The second export takes its score from the five-second mark of the full film. Scene-local cues still start on the scene clock. Each export remixes the original sounds so changing a bus gain leaves picture caches intact.
+In the first export, check that the `horizon` and `reflection` scene events report `"cached":true` when their inputs and renderer are unchanged. The second export takes its score from the five-second mark of the full film. Scene-local cues still start on the scene clock. Studio mixes the selected scenes while it renders their pictures. It keeps the mastered AAC track for the next export. Changing a bus gain, a cue or an audio file starts a fresh mix and leaves picture caches intact. For an excerpt, Studio applies fades, ducking and normalization across the intersecting scenes before cutting the audio at the requested frame boundaries.
 
 ## Place a clip
 

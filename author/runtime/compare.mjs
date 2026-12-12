@@ -1,6 +1,4 @@
-import { join } from 'node:path'
-import { destination, check, fingerprint, normalized, load, select } from './files.mjs'
-import { writeFileSync } from 'node:fs'
+import { destination, check, fingerprint, normalized, load, parallel, select } from './files.mjs'
 
 // Preserve native key interpolation and sampled track frame rates in a frozen film.
 function transform(track, fn) {
@@ -36,29 +34,27 @@ function label(stage, caption) {
   )
 }
 
-async function grid(items, { ctx, out, cols, native, materialize, run }) {
+async function grid(items, { ctx, out, cols, still, run }) {
   const output = destination(out, { project: ctx, ext: '.png' })
-  const images = []
-  for (const [i, { scene, caption, frame }] of items.entries()) {
-    const stage = structuredClone((await materialize(scene, ctx)).stage)
+  const images = await parallel(items, async ({ scene, caption, frame }) => {
+    const stage = structuredClone(scene.stage)
     label(stage, caption)
-    const file = join(ctx.temp, 'card-' + i + '.json')
-    writeFileSync(file, JSON.stringify(stage))
-    const png = join(ctx.temp, 'card-' + i + '.png')
-    const scale = Math.min(1, 1200 / Math.max(stage.width, stage.height))
-    native([
-      'stage',
-      file,
-      '--frame',
-      frame,
-      '--scale',
-      Math.min(1, Math.max(scale, 64 / Math.min(stage.width, stage.height))),
-      '--out',
-      png,
-    ])
-    images.push(png)
-  }
-  run(process.env.STUDIO_BIN, ['sheet', ...images, '-o', output, '--cols', cols, '--tile-width', 640])
+    const scale = Math.min(
+      1,
+      Math.max(1200 / Math.max(stage.width, stage.height), 64 / Math.min(stage.width, stage.height)),
+    )
+    return (await still({ ...scene, stage }, { ctx, frame, scale })).path
+  })
+  await run(process.env.STUDIO_BIN, [
+    'sheet',
+    ...images,
+    '-o',
+    output,
+    '--cols',
+    cols,
+    '--tile-width',
+    640,
+  ])
   return output
 }
 
@@ -102,6 +98,7 @@ export async function compare(req, env) {
   const other = await load(req.after ?? req.before, req)
   const left = new Map(ctx.scenes.map((s) => [s.name, s]))
   const right = new Map(other.scenes.map((s) => [s.name, s]))
+  const { ids } = ctx
   const changes = [],
     items = []
   for (const name of new Set([...left.keys(), ...right.keys()])) {
@@ -111,7 +108,7 @@ export async function compare(req, env) {
       changes.push({ name, kind: a ? 'removed' : 'added' })
       continue
     }
-    const fields = changedFields(await normalized(a.stage), await normalized(b.stage))
+    const fields = changedFields(await normalized(a.stage, ids), await normalized(b.stage, ids))
     if (a.start !== b.start) fields.push('start')
     const marks = changedFields(a.marks, b.marks).map((mark) => ({
       mark,
@@ -146,7 +143,8 @@ export async function compare(req, env) {
       }
     }
   }
-  const audio = async (p) => fingerprint({ surfaces: [], audio: p.film.audio ?? [], mix: p.film.mix })
+  const audio = async (p) =>
+    fingerprint({ surfaces: [], audio: p.film.audio ?? [], mix: p.film.mix }, ids)
   const mixChanged = (await audio(ctx)) !== (await audio(other))
   const result = {
     changed: !!changes.length || mixChanged,

@@ -30,7 +30,7 @@ export function read(file) {
 }
 export async function digest(file) {
   const h = createHash('sha256')
-  for await (const chunk of createReadStream(file)) h.update(chunk)
+  for await (const chunk of createReadStream(file, { highWaterMark: 1024 * 1024 })) h.update(chunk)
   return h.digest('hex')
 }
 export function atomic(file, data) {
@@ -43,6 +43,29 @@ export function atomic(file, data) {
     rmSync(tmp, { force: true })
   }
 }
+export async function intact(path) {
+  const receipt = path + '.sha256'
+  return (
+    existsSync(path) && existsSync(receipt) && readFileSync(receipt, 'utf8') === (await digest(path))
+  )
+}
+
+// Keep in-progress files private, even when two CLI jobs compute the same key.
+export async function cachedFile(path, build) {
+  if (await intact(path)) return { path, cached: true }
+  const scratch = mkdtempSync(join(dirname(path), 'encode-'))
+  try {
+    const partial = join(scratch, basename(path))
+    await build(partial)
+    const checksum = await digest(partial)
+    renameSync(partial, path)
+    atomic(path + '.sha256', checksum)
+    return { path, cached: false }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
 export function inside(root, path) {
   const rel = relative(root, realpathSync(path))
   if (isAbsolute(rel) || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\'))
@@ -116,19 +139,43 @@ export async function identity(path) {
   return h.digest('hex')
 }
 
-export async function normalized(stage) {
+// Limit concurrent native processes, preserve timeline order, and drain running
+// children on failure before the caller removes their shared scratch directory.
+export async function parallel(items, work = (job) => job()) {
+  const results = []
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const index = next++
+      try {
+        results[index] = await work(items[index], index)
+      } catch (error) {
+        next = items.length
+        throw error
+      }
+    }
+  }
+  const workers = await Promise.allSettled([worker(), worker()])
+  for (const result of workers) if (result.status === 'rejected') throw result.reason
+  return results
+}
+
+export async function normalized(stage, ids = new Map()) {
   const paths = new Set()
   const film = { scenes: [{ stage: structuredClone(stage) }] }
   refs(film, (path) => {
     paths.add(path)
     return path
   })
-  const ids = new Map()
-  for (const path of paths) ids.set(path, await identity(path))
-  return refs(film, (path) => ids.get(path)).scenes[0].stage
+  const values = new Map()
+  for (const path of paths) {
+    if (!ids.has(path)) ids.set(path, identity(path))
+    values.set(path, await ids.get(path))
+  }
+  return refs(film, (path) => values.get(path)).scenes[0].stage
 }
-export async function fingerprint(stage) {
-  return hash(JSON.stringify(await normalized(stage)))
+export async function fingerprint(stage, ids) {
+  return hash(JSON.stringify(await normalized(stage, ids)))
 }
 export const frameCount = (stage) => Math.round(Math.fround(Math.fround(stage.duration_sec) * stage.fps))
 function format(film) {

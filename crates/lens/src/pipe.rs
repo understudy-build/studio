@@ -199,7 +199,7 @@ impl PipeEngine {
         write_rgba_to_texture(&self.queue, &self.src_tex, self.dims, rgba)?;
         let info = FrameInfo {
             frame_index,
-            max_blur_px: 0.0,
+            depth_of_field: false,
         };
         let overlay = &mut self.overlay;
         let pipeline = &self.blit_pipeline;
@@ -260,7 +260,7 @@ impl PipeEngine {
                 encode_pipe_blit(pipeline, bg, enc, target);
                 Ok(FrameInfo {
                     frame_index,
-                    max_blur_px: 0.0,
+                    depth_of_field: false,
                 })
             },
             on_frame,

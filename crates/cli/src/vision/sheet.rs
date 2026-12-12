@@ -88,7 +88,10 @@ pub(super) fn save(scene: &Scene, out: &Output<'_>) -> Result<(), CliError> {
         tone: Tone::Neutral,
     };
     let mut engine = StageEngine::new(GpuContext::new()?, stage, &scene.assets, finish)?;
-    let mut media = scene.assets.open_dynamic_streams(stage.fps as f32)?;
+    let frames: Vec<_> = out.samples.iter().map(|s| s.frame).collect();
+    let mut media = scene
+        .assets
+        .open_review_streams(stage.fps as f32, &frames)?;
     let scale = (480. / f64::from(stage.width)).min(608. / f64::from(stage.height));
     let w = (f64::from(stage.width) * scale).round().max(1.) as u32;
     let h = (f64::from(stage.height) * scale).round().max(1.) as u32;

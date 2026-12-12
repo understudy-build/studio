@@ -1,7 +1,6 @@
-//! Raster scene pass for a [`Stage`]: textured, rounded quads with a depth buffer. Color and blur
-//! radius render into two targets with ordinary alpha blending, then a pack pass hands the shared
-//! [`PostChain`] linear color plus a signed circle of confusion. The flat overlay renders into its
-//! own layer, which the post chain lays over the finished picture.
+//! Raster scene pass for a [`Stage`]. Sharp frames draw directly into the [`PostChain`] input.
+//! With depth of field, color and signed blur radius blend separately by coverage, then a pack
+//! pass combines them. The flat overlay goes over the finished picture.
 
 use bytemuck::{Pod, Zeroable};
 use image::RgbaImage;
@@ -13,6 +12,7 @@ use crate::{
     shaders, tex_entry, uniform_entry,
 };
 
+const COC_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -382,7 +382,7 @@ impl StageEngine {
                 write_mask: wgpu::ColorWrites::ALL,
             }),
             Some(wgpu::ColorTargetState {
-                format: TARGET_FORMAT,
+                format: COC_FORMAT,
                 blend: Some(over),
                 write_mask: wgpu::ColorWrites::ALL,
             }),
@@ -496,7 +496,7 @@ impl StageEngine {
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
         let color_view = target("stage-color", TARGET_FORMAT);
-        let coc_view = target("stage-coc", TARGET_FORMAT);
+        let coc_view = target("stage-coc", COC_FORMAT);
         let depth_view = target("stage-depth", DEPTH_FORMAT);
         let overlay_view = target("stage-overlay", TARGET_FORMAT);
 
@@ -651,7 +651,8 @@ impl StageEngine {
             for tex in textures.iter_mut() {
                 tex.regenerate_if_dirty(device, enc, mip_gen);
             }
-            pass_ctx.encode_scene(frame, enc, target);
+            pass_ctx.encode_surfaces(frame, enc, target);
+            pass_ctx.encode_overlay(frame, enc);
         })
     }
 
@@ -737,6 +738,9 @@ impl StageEngine {
             overlay_view: &self.overlay_view,
             background,
         };
+        // The targets survive submissions. A held card can keep its pixels while a cursor
+        // moves over it. The post chain still runs each frame for grain and aperture jitter.
+        let mut previous: Option<Frame> = None;
         let result = self.post.render_stream_yuv(
             device,
             queue,
@@ -747,7 +751,9 @@ impl StageEngine {
                     let mut updater = StageImageUpdater { queue, textures };
                     prepare(&mut updater, item)?
                 };
-                for tex in textures.iter_mut() {
+                for tex in textures.iter_mut().filter(|tex| tex.dirty) {
+                    // A video update changes the image behind an otherwise identical binding.
+                    previous = None;
                     tex.regenerate_if_dirty(device, enc, mip_gen);
                 }
                 let info = write_stage_uniforms(
@@ -760,7 +766,19 @@ impl StageEngine {
                     &frame,
                     &mut scratch,
                 );
-                pass_ctx.encode_scene(&frame, enc, target);
+                if previous
+                    .as_ref()
+                    .is_none_or(|last| last.view != frame.view || last.quads != frame.quads)
+                {
+                    pass_ctx.encode_surfaces(&frame, enc, target);
+                }
+                if previous
+                    .as_ref()
+                    .is_none_or(|last| last.sprites != frame.sprites)
+                {
+                    pass_ctx.encode_overlay(&frame, enc);
+                }
+                previous = Some(frame);
                 Ok(info)
             },
             on_frame,
@@ -788,8 +806,12 @@ struct StagePassRefs<'a> {
     background: [f32; 3],
 }
 
+fn depth_of_field(frame: &Frame) -> bool {
+    frame.view.coc_scale != 0.0 && frame.view.max_blur_px != 0.0
+}
+
 impl StagePassRefs<'_> {
-    fn encode_scene(
+    fn encode_surfaces(
         &self,
         frame: &Frame,
         enc: &mut wgpu::CommandEncoder,
@@ -797,31 +819,25 @@ impl StagePassRefs<'_> {
     ) {
         let [r, g, b] = self.background.map(f64::from);
         let far_coc = f64::from(frame.view.coc_scale.min(frame.view.max_blur_px));
-        let attachment = |view, clear| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })
-        };
+        // Without defocus the finish ignores alpha, so draw straight into its input.
+        let blur = depth_of_field(frame);
+        let color = if blur { self.color_view } else { target };
+        let mut coc = attachment(
+            self.coc_view,
+            wgpu::Color {
+                r: far_coc,
+                ..wgpu::Color::BLACK
+            },
+        );
+        if !blur {
+            coc.ops.store = wgpu::StoreOp::Discard;
+        }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stage-pass"),
                 color_attachments: &[
-                    attachment(self.color_view, wgpu::Color { r, g, b, a: 1.0 }),
-                    attachment(
-                        self.coc_view,
-                        wgpu::Color {
-                            r: far_coc,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 1.0,
-                        },
-                    ),
+                    Some(attachment(color, wgpu::Color { r, g, b, a: 1.0 })),
+                    Some(coc),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: self.depth_view,
@@ -850,31 +866,12 @@ impl StagePassRefs<'_> {
                 rp.draw(0..6, 0..1);
             }
         }
-        {
-            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage-overlay"),
-                color_attachments: &[attachment(self.overlay_view, wgpu::Color::TRANSPARENT)],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(self.sprite_pipeline);
-            for (i, s) in frame.sprites.iter().enumerate() {
-                let tex_bg = match s.paint {
-                    SpritePaint::Image(img) => &self.image_bgs[img],
-                    SpritePaint::Color(_)
-                    | SpritePaint::Ripple { .. }
-                    | SpritePaint::Spotlight { .. } => self.blank_bg,
-                };
-                rp.set_bind_group(0, &self.sprites.bg, &[self.sprites.offset(i)]);
-                rp.set_bind_group(1, tex_bg, &[]);
-                rp.draw(0..6, 0..1);
-            }
+        if !blur {
+            return;
         }
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("stage-pack"),
-            color_attachments: &[attachment(target, wgpu::Color::BLACK)],
+            color_attachments: &[Some(attachment(target, wgpu::Color::BLACK))],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -883,6 +880,47 @@ impl StagePassRefs<'_> {
         rp.set_pipeline(self.pack_pipeline);
         rp.set_bind_group(0, self.pack_bg, &[]);
         rp.draw(0..3, 0..1);
+    }
+
+    fn encode_overlay(&self, frame: &Frame, enc: &mut wgpu::CommandEncoder) {
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("stage-overlay"),
+            color_attachments: &[Some(attachment(
+                self.overlay_view,
+                wgpu::Color::TRANSPARENT,
+            ))],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(self.sprite_pipeline);
+        for (i, s) in frame.sprites.iter().enumerate() {
+            let tex_bg = match s.paint {
+                SpritePaint::Image(img) => &self.image_bgs[img],
+                SpritePaint::Color(_)
+                | SpritePaint::Ripple { .. }
+                | SpritePaint::Spotlight { .. } => self.blank_bg,
+            };
+            rp.set_bind_group(0, &self.sprites.bg, &[self.sprites.offset(i)]);
+            rp.set_bind_group(1, tex_bg, &[]);
+            rp.draw(0..6, 0..1);
+        }
+    }
+}
+
+const fn attachment(
+    view: &wgpu::TextureView,
+    clear: wgpu::Color,
+) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(clear),
+            store: wgpu::StoreOp::Store,
+        },
     }
 }
 
@@ -975,7 +1013,7 @@ fn write_stage_uniforms(
 
     FrameInfo {
         frame_index: frame.index,
-        max_blur_px: v.max_blur_px,
+        depth_of_field: depth_of_field(frame),
     }
 }
 
@@ -1032,6 +1070,60 @@ mod tests {
     }
 
     #[test]
+    fn sharp_frames_match_the_optical_path_after_focus_and_overlay_changes() {
+        let stage: Stage = serde_json::from_str(
+            r##"{
+                "width": 168, "height": 96, "duration_sec": 1, "background": "#000000",
+                "camera": { "target": [0, 0, 0], "distance": 10, "elevation_deg": 0 },
+                "surfaces": [{ "name": "card", "size": [6, 3], "position": [0, 0, 0],
+                               "opacity": 0.75, "color": "#ffffff" }],
+                "overlay": [{ "type": "rect", "color": "#ff0000", "rect": [0, 0, 20, 20] }]
+            }"##,
+        )
+        .unwrap();
+        let assets = stage.prepare(Path::new("."), 1.0).unwrap();
+        let finish = Finish {
+            grain_strength: 0.0,
+            halation: 0.3,
+            vignette: 0.0,
+            tone: Tone::Neutral,
+        };
+        let mut engine =
+            StageEngine::new(GpuContext::new().unwrap(), &stage, &assets, finish).unwrap();
+        let sharp = stage.frame(0, &assets);
+        let mut optical = sharp.clone();
+        // A nonzero aperture below the blur threshold exercises the full optical path.
+        optical.view.coc_scale = 0.001;
+        let mut blurred = sharp.clone();
+        blurred.view.coc_scale = 20.0;
+        blurred.view.focus = 5.0;
+        let mut bare = sharp.clone();
+        bare.sprites.clear();
+
+        let reference = engine.render_rgba(&optical).unwrap();
+        assert!(reference != engine.render_rgba(&blurred).unwrap());
+        assert!(reference == engine.render_rgba(&sharp).unwrap());
+        assert!(reference == engine.render_rgba(&optical).unwrap());
+
+        for format in [YuvFormat::Planar420, YuvFormat::Nv12] {
+            let mut output = Vec::new();
+            let frames = [&optical, &blurred, &sharp, &bare, &bare, &sharp];
+            engine
+                .render_stream_yuv(frames.into_iter().cloned(), format, |_, pixels| {
+                    output.push(pixels.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(output.len(), frames.len());
+            assert!(output[0] != output[1]);
+            assert!(output[0] == output[2]);
+            assert!(output[2] != output[3]);
+            assert!(output[3] == output[4]);
+            assert!(output[0] == output[5]);
+        }
+    }
+
+    #[test]
     fn updates_dynamic_sequence_surface_texture_across_frames_on_gpu() {
         let dir = std::env::temp_dir().join(format!("studio-stage-dyn-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
@@ -1079,6 +1171,25 @@ mod tests {
         let c1 = img1.get_pixel(160, 90).0;
         assert!(c0[0] > 200 && c0[1] < 50, "frame 0 should be red: {c0:?}");
         assert!(c1[1] > 200 && c1[0] < 50, "frame 1 should be green: {c1:?}");
+
+        let mut luma = Vec::new();
+        engine
+            .render_stream_yuv_with(
+                0..2,
+                YuvFormat::Planar420,
+                |updater, &index| {
+                    for (slot, image) in assets.sample_dynamic_at(index as f32 * 0.15).unwrap() {
+                        updater.update_image(slot, &image)?;
+                    }
+                    Ok(stage.frame(index, &assets))
+                },
+                |_, pixels| {
+                    luma.push(pixels[90 * 320 + 160]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(luma[0] < 100 && luma[1] > 130, "red to green: {luma:?}");
 
         drop(std::fs::remove_dir_all(&dir));
     }
