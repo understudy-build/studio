@@ -132,6 +132,16 @@ jobs:
         with:
           tool: nextest
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Test authored stages and CLI exports
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          cargo build --locked --bin studio
+          node --test tests/*.test.mjs
+
       - name: Run full workspace tests including Metal GPU suite
         run: cargo nextest run --profile ci --workspace --locked
 

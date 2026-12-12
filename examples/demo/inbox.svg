@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="560" viewBox="0 0 1000 560">
+  <rect width="1000" height="560" fill="#fff"/>
+  <rect width="220" height="560" fill="#f7f8fb"/>
+  <path d="M220 0v560M220 88h780M276 262h666M276 352h666" stroke="#e6e9ef" stroke-width="2"/>
+  <rect x="20" y="106" width="180" height="46" rx="8" fill="#eae7ff"/>
+  <rect x="780" y="356" width="122" height="58" rx="14" fill="#523acc"/>
+  <g fill="#1e2435" font-family="Arial, Helvetica, sans-serif">
+    <text x="35" y="56" font-size="26" font-weight="700">Orbit</text>
+    <g font-size="20" fill="#62697d"><text x="40" y="136" fill="#523acc">Inbox</text><text x="40" y="188">Sent</text><text x="40" y="240">Drafts</text></g>
+    <text x="276" y="55" font-size="22" font-weight="700">Inbox</text>
+    <text x="276" y="170" font-size="34" font-weight="700">Ready for review</text>
+    <text x="276" y="220" font-size="21" fill="#62697d">The launch film is ready. Can we share it today?</text>
+    <text x="276" y="316" font-size="21">Looks great. Let's ship it!</text>
+    <text x="815" y="393" font-size="22" fill="#fff">Send</text>
+  </g>
+</svg>

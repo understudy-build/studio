@@ -57,7 +57,7 @@ impl YuvFormat {
 
 /// Reusable headless wgpu device + queue so callers can initialize GPU context in parallel with
 /// CPU asset decoding.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,

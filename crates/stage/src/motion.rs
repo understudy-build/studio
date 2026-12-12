@@ -253,8 +253,8 @@ impl<R: BufRead> MotionStream<R> {
             if item_idx == index {
                 return Ok(Some(item));
             }
-            self.buffered.insert(item_idx, item);
             if item_idx > index {
+                self.buffered.insert(item_idx, item);
                 break;
             }
         }

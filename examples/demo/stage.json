@@ -1,0 +1,23 @@
+{
+  "$schema": "./stage.schema.json",
+  "width": 1280, "height": 720, "fps": 30, "duration_sec": 4,
+  "background": "#e9edf3",
+  "camera": {
+    "target": [0, 0, 0],
+    "distance": [[0, 7.8], [2, 6.4], [4, 6.4]],
+    "elevation_deg": [[0, 12], [2, 0]],
+    "azimuth_deg": [[0, -18], [2, 0]]
+  },
+  "surfaces": [
+    {
+      "name": "inbox", "position": [0, 0, 0], "size": [5, 2.8],
+      "corner_radius": 0.1, "textures": [{"src": "inbox.svg"}]
+    }
+  ],
+  "overlay": [
+    {
+      "type": "cursor", "x": [[2, 1060], [2.8, 970]], "y": [[2, 590], [2.8, 465]],
+      "opacity": [[1.8, 0], [2.1, 1]], "clicks": [{"at": 3, "color": "#523acc"}]
+    }
+  ]
+}

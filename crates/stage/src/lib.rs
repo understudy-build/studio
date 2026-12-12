@@ -3,6 +3,7 @@
 //! so a film is a pure function of `t`: [`Stage::frame`] returns what the renderer draws for any
 //! frame, with no state carried between frames.
 
+mod audio;
 pub mod media;
 mod motion;
 mod overlay;
@@ -15,6 +16,7 @@ use image::RgbaImage;
 use serde::Deserialize;
 use thiserror::Error;
 
+pub use audio::Clip;
 pub use media::{
     DynamicMedia, MediaError, MediaKind, MediaOptions, MediaStream, VideoInfo, classify_media_path,
     list_sequence_frames, probe_video,
@@ -38,7 +40,7 @@ pub enum StageError {
     InvalidDimensions { width: u32, height: u32 },
     #[error("invalid frame rate {0} (must be between 1 and 240)")]
     InvalidFps(u32),
-    #[error("invalid duration {0}s (must be > 0)")]
+    #[error("invalid duration {0}s (must span at least one frame)")]
     InvalidDuration(f32),
     #[error("{track} has no keys")]
     EmptyTrack { track: String },
@@ -50,6 +52,8 @@ pub enum StageError {
     UnorderedTextures { surface: String },
     #[error("surface '{surface}': {problem}")]
     InvalidSurface { surface: String, problem: String },
+    #[error("audio {index}: {problem}")]
+    InvalidAudio { index: usize, problem: &'static str },
     #[error("overlay {index}: {problem}")]
     InvalidOverlay { index: usize, problem: String },
     #[error("invalid color '{0}' (expected #rrggbb)")]
@@ -132,6 +136,9 @@ pub struct Stage {
     /// Drawn over the picture in screen space, in order, in stage pixels.
     #[serde(default)]
     pub overlay: Vec<Overlay>,
+    /// Sounds mixed into the film in stage time.
+    #[serde(default)]
+    pub audio: Vec<Clip>,
     /// Output pixels per stage pixel, set by [`Stage::scale`].
     #[serde(skip, default = "unit")]
     px_scale: f32,
@@ -237,7 +244,7 @@ pub struct PoolResponse {
     pub spread: f32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum Fill {
     Color {
@@ -249,7 +256,7 @@ pub enum Fill {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Variant {
     #[serde(default)]
     pub from: f32,
@@ -275,7 +282,7 @@ pub struct Variant {
     pub start_sec: f32,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Wipe {
     pub duration_sec: f32,
     /// The side the new image enters from.
@@ -286,7 +293,7 @@ pub struct Wipe {
     pub caret: Option<Caret>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Caret {
     pub color: Color,
     pub width: f32,
@@ -297,7 +304,7 @@ pub struct Caret {
     pub glow_radius: f32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Detail {
     pub src: PathBuf,
     /// `[left, top, right, bottom]` as fractions of the surface, from its top-left corner.
@@ -445,6 +452,12 @@ impl Assets {
         !self.dynamic.is_empty()
     }
 
+    /// True if the GPU slot can differ from its initial image after a frame update.
+    #[must_use]
+    pub fn is_dynamic(&self, index: usize) -> bool {
+        self.dynamic.iter().any(|slot| slot.image_index == index)
+    }
+
     /// Decodes every dynamic texture at `time_sec` for random-access review frames (`--at`).
     ///
     /// # Errors
@@ -512,7 +525,7 @@ impl Stage {
         if !(1..=240).contains(&self.fps) {
             return Err(StageError::InvalidFps(self.fps));
         }
-        if self.duration_sec.is_nan() || self.duration_sec <= 0.0 {
+        if !self.duration_sec.is_finite() || self.total_frames() == 0 {
             return Err(StageError::InvalidDuration(self.duration_sec));
         }
         let cam = &self.camera;
@@ -577,6 +590,9 @@ impl Stage {
             tracks.push((format!("surface '{}'.opacity", s.name), &s.opacity));
             tracks.push((format!("surface '{}'.feather", s.name), &s.feather));
         }
+        for (index, clip) in self.audio.iter().enumerate() {
+            clip.validate(index)?;
+        }
         for (i, o) in self.overlay.iter().enumerate() {
             if let Overlay::Text(text) = o
                 && text.text.split_whitespace().next().is_none()
@@ -605,6 +621,23 @@ impl Stage {
     #[must_use]
     pub fn total_frames(&self) -> u32 {
         (self.duration_sec * self.fps as f32).round() as u32
+    }
+
+    /// Whether a previous preparation is reusable with unchanged files and SVG scale.
+    /// Camera, light and surface transforms are evaluated after preparation.
+    #[must_use]
+    pub fn shares_assets(&self, previous: &Self) -> bool {
+        self.width == previous.width
+            && self.height == previous.height
+            && self.fps == previous.fps
+            && self.px_scale.to_bits() == previous.px_scale.to_bits()
+            && self.fonts == previous.fonts
+            && self.overlay == previous.overlay
+            && self
+                .surfaces
+                .iter()
+                .map(|s| &s.fill)
+                .eq(previous.surfaces.iter().map(|s| &s.fill))
     }
 
     /// Decodes every distinct image once (in parallel), probes any video clips or frame sequences,

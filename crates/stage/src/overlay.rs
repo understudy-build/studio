@@ -11,7 +11,7 @@ use crate::media::{DynamicMedia, MediaKind, MediaOptions, classify_media_path};
 use crate::raster::{BoxError, Raster, ink_box};
 use crate::{Color, DynamicImageSlot, Track};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Overlay {
     /// A solid field, e.g. a full-frame tint behind text.
@@ -141,7 +141,7 @@ pub struct Click {
 }
 
 /// Keyframed or per-frame pointer overlay with optional click-ripple events.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Cursor {
     pub x: Track,
     pub y: Track,
@@ -163,7 +163,7 @@ pub struct Cursor {
 }
 
 /// Full-frame dimming layer with a softly feathered rounded-rectangle spotlight cutout.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Spotlight {
     /// `[x, y, width, height]` of the lit region in stage pixels.
     pub rect: [Track; 4],
@@ -211,7 +211,7 @@ fn ease_out_cubic(x: f32) -> f32 {
 }
 
 /// One line of text, centered on `center`, whose words rise in one after another.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Text {
     pub text: String,
     pub center: [f32; 2],
@@ -235,7 +235,7 @@ pub struct Text {
     pub opacity: Track,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Font {
     pub family: String,
     pub size: f32,
@@ -258,7 +258,7 @@ pub enum WordOrder {
     RightToLeft,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Marker {
     pub color: Color,
     pub radius: f32,
@@ -266,7 +266,7 @@ pub struct Marker {
     pub gap: f32,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Underline {
     pub color: Color,
     pub thickness: f32,

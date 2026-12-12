@@ -20,6 +20,8 @@ const SEQUENCE_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
 
 #[derive(Debug, Error)]
 pub enum MediaError {
+    #[error("invalid media time {0}")]
+    InvalidTime(f32),
     #[error("no image frames found for sequence '{0}'")]
     EmptySequence(PathBuf),
     #[error("invalid frame-sequence pattern '{0}'")]
@@ -333,15 +335,18 @@ fn trim_leading_zeros(bytes: &[u8]) -> &[u8] {
 }
 
 #[derive(Debug, Clone)]
+struct Video {
+    path: PathBuf,
+    codec: String,
+    timeline_fps: f32,
+    duration_sec: Option<f32>,
+    looping: bool,
+}
+
+#[derive(Debug, Clone)]
 enum DynamicSourceKind {
-    Video {
-        path: PathBuf,
-        codec: String,
-        duration_sec: Option<f32>,
-    },
-    Sequence {
-        frames: Vec<PathBuf>,
-    },
+    Video(Video),
+    Sequence(Sequence),
 }
 
 /// A probed video clip or image frame sequence that supports both random-access frame seeks and
@@ -351,7 +356,6 @@ pub struct DynamicMedia {
     width: u32,
     height: u32,
     fps: f32,
-    looping: bool,
     start_sec: f32,
     kind: DynamicSourceKind,
 }
@@ -373,13 +377,14 @@ impl DynamicMedia {
                     width: info.width,
                     height: info.height,
                     fps,
-                    looping: options.looping,
                     start_sec,
-                    kind: DynamicSourceKind::Video {
+                    kind: DynamicSourceKind::Video(Video {
                         path: path.to_path_buf(),
                         codec: info.codec,
                         duration_sec: info.duration_sec,
-                    },
+                        timeline_fps: default_fps.max(1e-3),
+                        looping: options.looping,
+                    }),
                 })
             }
             MediaKind::Sequence => {
@@ -398,9 +403,11 @@ impl DynamicMedia {
                     width,
                     height,
                     fps,
-                    looping: options.looping,
                     start_sec,
-                    kind: DynamicSourceKind::Sequence { frames },
+                    kind: DynamicSourceKind::Sequence(Sequence {
+                        frames,
+                        looping: options.looping,
+                    }),
                 })
             }
             MediaKind::Static => Err(MediaError::InvalidPattern(path.to_path_buf())),
@@ -420,40 +427,47 @@ impl DynamicMedia {
     #[must_use]
     pub const fn frame_count(&self) -> Option<usize> {
         match &self.kind {
-            DynamicSourceKind::Sequence { frames } => Some(frames.len()),
-            DynamicSourceKind::Video { .. } => None,
+            DynamicSourceKind::Sequence(seq) => Some(seq.frames.len()),
+            DynamicSourceKind::Video(_) => None,
         }
     }
 
-    /// Decodes a single RGBA8 frame at `local_time_sec` (seconds since this clip began).
+    /// Full source duration before applying the playback offset or looping.
+    #[must_use]
+    pub fn duration_sec(&self) -> Option<f32> {
+        match &self.kind {
+            DynamicSourceKind::Video(video) => video.duration_sec,
+            DynamicSourceKind::Sequence(sequence) => Some(sequence.frames.len() as f32 / self.fps),
+        }
+    }
+
+    /// Decodes one RGBA8 frame at `local_time_sec`. Video uses the timeline rate passed to
+    /// [`Self::open`] so an export at that rate selects the same frame.
     ///
     /// # Errors
     ///
     /// Returns [`MediaError`] if seeking or image decoding fails.
     pub fn frame_at(&self, local_time_sec: f32) -> Result<RgbaImage, MediaError> {
-        let t = (local_time_sec.max(0.0) + self.start_sec).max(0.0);
+        if !local_time_sec.is_finite() {
+            return Err(MediaError::InvalidTime(local_time_sec));
+        }
+        let t = local_time_sec.max(0.0) + self.start_sec;
         match &self.kind {
-            DynamicSourceKind::Sequence { frames } => {
-                let idx = self.sequence_index(t, frames.len());
-                decode_sequence_frame(&frames[idx], self.width, self.height)
+            DynamicSourceKind::Sequence(seq) => {
+                let idx = seq.index(t * self.fps);
+                decode_sequence_frame(&seq.frames[idx], self.width, self.height)
             }
-            DynamicSourceKind::Video {
-                path,
-                codec,
-                duration_sec,
-            } => {
-                let seek_t = match duration_sec {
-                    Some(dur) if *dur > 0.0 => {
-                        if self.looping {
-                            t % *dur
-                        } else {
-                            // Stay slightly inside EOF so ffmpeg returns the final frame cleanly.
-                            t.min((*dur - 0.5 / self.fps.max(1.0)).max(0.0))
-                        }
-                    }
-                    _ => t,
-                };
-                decode_video_frame_at(path, codec, seek_t, self.width, self.height)
+            DynamicSourceKind::Video(video) => {
+                let frame = (local_time_sec.max(0.0) * video.timeline_fps).round() as u64;
+                let mut cmd = video.input(self.start_sec);
+                // Select after resampling. Seeking to a timestamp first can skip a repeated
+                // frame, or return no pixels past the last presentation timestamp.
+                let filter = format!(
+                    "fps={:.6},tpad=stop_mode=clone:stop=-1,trim=start_frame={frame}",
+                    video.timeline_fps
+                );
+                cmd.args(["-vf", &filter, "-frames:v", "1"]);
+                decode_video_frame(cmd, self.dimensions())
             }
         }
     }
@@ -466,32 +480,26 @@ impl DynamicMedia {
     pub fn open_stream(&self, target_fps: f32) -> Result<MediaStream, MediaError> {
         let frame_bytes = (self.width as usize) * (self.height as usize) * 4;
         match &self.kind {
-            DynamicSourceKind::Sequence { frames } => Ok(MediaStream {
+            DynamicSourceKind::Sequence(seq) => Ok(MediaStream {
                 width: self.width,
                 height: self.height,
                 fps: self.fps,
-                looping: self.looping,
                 start_sec: self.start_sec,
                 buf: vec![0_u8; frame_bytes],
                 has_frame: false,
                 inner: StreamInner::Sequence {
-                    frames: frames.clone(),
+                    seq: seq.clone(),
                     last_index: None,
                 },
             }),
-            DynamicSourceKind::Video { path, codec, .. } => {
-                let reader = spawn_video_reader(
-                    path,
-                    codec,
-                    target_fps.max(1e-3),
-                    self.start_sec,
-                    self.looping,
-                )?;
+            DynamicSourceKind::Video(video) => {
+                let mut cmd = video.input(self.start_sec);
+                cmd.args(["-vf", &format!("fps={:.6}", target_fps.max(1e-3))]);
+                let reader = spawn_video_reader(cmd)?;
                 Ok(MediaStream {
                     width: self.width,
                     height: self.height,
                     fps: target_fps.max(1e-3),
-                    looping: self.looping,
                     start_sec: self.start_sec,
                     buf: vec![0_u8; frame_bytes],
                     has_frame: false,
@@ -504,9 +512,19 @@ impl DynamicMedia {
             }
         }
     }
+}
 
-    fn sequence_index(&self, t: f32, len: usize) -> usize {
-        let raw = (t * self.fps).floor().max(0.0) as usize;
+#[derive(Debug, Clone)]
+struct Sequence {
+    frames: Vec<PathBuf>,
+    looping: bool,
+}
+
+impl Sequence {
+    fn index(&self, position: f32) -> usize {
+        // Dividing a frame by its rate and multiplying back may land one ULP below the integer.
+        let len = self.frames.len();
+        let raw = position.next_up().floor() as usize;
         if self.looping {
             raw % len
         } else {
@@ -543,7 +561,7 @@ enum StreamInner {
         frames_read: u64,
     },
     Sequence {
-        frames: Vec<PathBuf>,
+        seq: Sequence,
         last_index: Option<usize>,
     },
 }
@@ -554,7 +572,6 @@ pub struct MediaStream {
     width: u32,
     height: u32,
     fps: f32,
-    looping: bool,
     start_sec: f32,
     buf: Vec<u8>,
     has_frame: bool,
@@ -581,18 +598,13 @@ impl MediaStream {
             return Ok(None);
         }
         match &mut self.inner {
-            StreamInner::Sequence { frames, last_index } => {
+            StreamInner::Sequence { seq, last_index } => {
                 let t = (local_time_sec + self.start_sec).max(0.0);
-                let raw = (t * self.fps).floor().max(0.0) as usize;
-                let idx = if self.looping {
-                    raw % frames.len()
-                } else {
-                    raw.min(frames.len() - 1)
-                };
+                let idx = seq.index(t * self.fps);
                 if *last_index == Some(idx) && self.has_frame {
                     return Ok(None);
                 }
-                let img = decode_sequence_frame(&frames[idx], self.width, self.height)?;
+                let img = decode_sequence_frame(&seq.frames[idx], self.width, self.height)?;
                 self.buf.copy_from_slice(img.as_raw());
                 *last_index = Some(idx);
                 self.has_frame = true;
@@ -652,35 +664,26 @@ const fn alpha_decoder_for_codec(codec: &str) -> Option<&'static str> {
     }
 }
 
-fn spawn_video_reader(
-    path: &Path,
-    codec: &str,
-    target_fps: f32,
-    start_sec: f32,
-    looping: bool,
-) -> Result<VideoReader, MediaError> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin"]);
-    if let Some(dec) = alpha_decoder_for_codec(codec) {
-        cmd.args(["-c:v", dec]);
+impl Video {
+    fn input(&self, start_sec: f32) -> Command {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-nostdin"]);
+        if let Some(dec) = alpha_decoder_for_codec(&self.codec) {
+            cmd.args(["-c:v", dec]);
+        }
+        if self.looping {
+            cmd.args(["-stream_loop", "-1"]);
+        }
+        if start_sec > 0.0 {
+            cmd.args(["-ss", &format!("{start_sec:.6}")]);
+        }
+        cmd.arg("-i").arg(&self.path).args(["-an", "-sn", "-dn"]);
+        cmd
     }
-    if looping {
-        cmd.args(["-stream_loop", "-1"]);
-    }
-    if start_sec > 0.0 {
-        cmd.args(["-ss", &format!("{start_sec:.6}")]);
-    }
-    cmd.arg("-i")
-        .arg(path)
-        .args([
-            "-vf",
-            &format!("fps={target_fps:.6}"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-",
-        ])
+}
+
+fn spawn_video_reader(mut cmd: Command) -> Result<VideoReader, MediaError> {
+    cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -698,44 +701,25 @@ fn spawn_video_reader(
     })
 }
 
-fn decode_video_frame_at(
-    path: &Path,
-    codec: &str,
-    time_sec: f32,
-    width: u32,
-    height: u32,
+fn decode_video_frame(
+    mut cmd: Command,
+    (width, height): (u32, u32),
 ) -> Result<RgbaImage, MediaError> {
     let expected = (width as usize) * (height as usize) * 4;
-    let try_decode = |seek: f32| -> Result<Vec<u8>, MediaError> {
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-v", "error", "-nostdin"]);
-        if let Some(dec) = alpha_decoder_for_codec(codec) {
-            cmd.args(["-c:v", dec]);
-        }
-        if seek > 0.0 {
-            cmd.args(["-ss", &format!("{seek:.6}")]);
-        }
-        cmd.arg("-i")
-            .arg(path)
-            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
-        let out = cmd.output().map_err(|e| MediaError::ToolFailed {
+    let out = cmd
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .map_err(|e| MediaError::ToolFailed {
             tool: "ffmpeg",
             message: e.to_string(),
         })?;
-        if !out.status.success() {
-            return Err(MediaError::ToolFailed {
-                tool: "ffmpeg",
-                message: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-        Ok(out.stdout)
-    };
-
-    let mut raw = try_decode(time_sec)?;
-    if raw.is_empty() && time_sec > 0.0 {
-        // Fallback when seeking right on or past the last frame.
-        raw = try_decode(0.0)?;
+    if !out.status.success() {
+        return Err(MediaError::ToolFailed {
+            tool: "ffmpeg",
+            message: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
     }
+    let raw = out.stdout;
     if raw.len() != expected {
         return Err(MediaError::FrameSizeMismatch {
             expected,

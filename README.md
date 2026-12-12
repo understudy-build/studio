@@ -14,6 +14,78 @@ cargo build --release --bin studio
 
 The compiled binary is `./target/release/studio`. Run `cargo install --path crates/cli` to place `studio` on your `PATH`.
 
+## Start with a working stage
+
+```bash
+studio init film
+cd film
+studio inspect stage.json --json
+studio stage stage.json --frame 84 -o still.png
+studio stage stage.json --from 60 --to 105 -o click.mp4
+studio stage stage.json -o film.mp4
+studio qc film.mp4 --stage stage.json
+```
+
+The [starter](examples/demo/stage.json) includes a sample inbox, camera move and cursor click. Replace `inbox.svg` with your own screenshot or recording and adjust the surface size to its aspect ratio. Paths in the stage resolve relative to the JSON file. `init` keeps existing files and supplies editor schemas for stages and shot lists. Use `studio skill` to print the authoring guide for a coding agent.
+
+### Review a frame while editing
+
+```bash
+studio stage stage.json --watch --frame 84 -o live.png
+```
+
+The terminal shows a scaled preview. Enter a zero-based frame number, a percentage such as `75%`, or `+` / `-` to step. Press Enter after each command. Enter `q` to quit. The full PNG updates in place, by default at `review/live.png`. Watch mode reads commands from stdin, so pass motion as a file.
+
+Saving the stage, a referenced texture, font, overlay or motion file refreshes the current frame. The GPU stays open. Camera edits reuse prepared images. An invalid edit leaves the previous PNG in place. Shortening a film moves the playhead to the last frame if needed. Video stills decode through the requested frame to match the export's frame rate and end hold. For fast seeking in a long recording, use a numbered image sequence.
+
+Both `stage` and `render` accept `--frame N -o still.png` or the half-open range `--from N --to M`. Omit either bound to use the beginning or end. The excerpt keeps the original motion, media and audio timing. For `--at` review, Studio rounds seconds to the nearest frame and treats the exact end time as the last frame. Check an excerpt with `studio qc click.mp4 --expected-frames 45 --expected-fps 30`.
+
+### Author motion in TypeScript
+
+The optional [authoring helpers](author/studio.ts) build ordinary stage JSON. Run the scripts from the generated project with Node 24. They need no npm packages. Studio does not execute scripts.
+
+```bash
+node showcase.ts > showcase.json
+studio stage showcase.json --at 0.4,1.6,3 --contact-sheet showcase.png
+node gallery.ts > gallery.json
+studio stage gallery.json -o gallery.mp4
+```
+
+```ts
+import {defineFilm, spring} from './studio.ts'
+
+const film = defineFilm({duration: 4, fps: 30, width: 1280, height: 720})
+film.screen('inbox.svg', {corner_radius: 0.1})
+film.camera.distance = film.track([8.2, 6.4], {
+  at: 0.2, duration: 1.8, ease: spring({bounce: 0.05}),
+})
+film.cursor([970, 465], [{at: 3, sound: 'click.wav'}])
+console.log(JSON.stringify(film))
+```
+
+Supply your own `click.wav` or omit `sound`. Clicks schedule the ripple and sound at the same time. `track` accepts `linear`, `easeOut`, `easeInOut` (default), a spring or a function of normalized progress. Add `loop: true` to repeat the motion. Use `stagger(index, {at, gap})` for successive starts, or `film.sample(({seconds}) => Math.sin(seconds))` for custom tracks. Time values are in seconds. A script edit takes effect after you regenerate the JSON.
+
+### Mix sound on a stage
+
+A stage can include an `audio` array. Use `--audio score.wav` to add a soundtrack from the command line. The mixer pads short audio with silence and trims long audio to the picture.
+
+```json
+{
+  "audio": [
+    {"src": "room.wav", "volume": 0.2, "loop": true, "duration_sec": 4, "fade_in_sec": 0.3, "fade_out_sec": 0.5},
+    {"src": "click.wav", "at": 3, "start_sec": 0.02}
+  ]
+}
+```
+
+`at` places the sound on the timeline. `start_sec` skips the beginning of the source. Both default to zero. Volume is a linear multiplier, default 1. Levels add, so leave headroom for overlapping sounds. A fade-out needs an explicit duration. Preview PNGs are silent.
+
+### Automate rendering
+
+`studio inspect` accepts either a shot list or a stage without opening a GPU. It reports frame count, fps, dimensions, assets, media timing, warnings and either shot spans and cuts or surface names, fonts and cues. A missing file produces a warning. A malformed timeline fails. Probing video requires `ffprobe`.
+
+Use `--json` on `stage`, `render` or `pipe` to read one JSON object per stdout line. During encoding, `progress.frame` is the absolute frame index and `progress.done` counts frames in this export. `frames` is null for unknown stream lengths. The `done` event names the output. Review sessions emit `still`, `sheet` or recoverable `error` events. Diagnostics stay on stderr. `render --raw` reserves stdout for pixels.
+
 ## Film a software showcase
 
 A film starts from a stitched 2x full-page screenshot (`full-page.png`), a declarative shot list (`examples/understudy.json`), and an optional Radiance `.hdr` studio environment (omitting `--hdri` falls back to a built-in synthetic studio lightmap).
@@ -315,6 +387,8 @@ Individual checks mirror [.github/workflows/ci.yml](.github/workflows/ci.yml):
 - Static analysis & docs: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`, `cargo hack check --workspace --feature-powerset --locked`
 - Dependencies & supply chain: `cargo shear`, `cargo deny --locked check`, `cargo vet --locked`, `cargo auditable build --release --locked --bin studio`
 - Tests & mutations: `cargo nextest run --workspace --locked`, `cargo test --workspace --doc --locked`, `just mutants-diff`
+
+Run `just test-cli` with Node 24, FFmpeg and a GPU for CLI, live review and TypeScript authoring tests.
 
 GPU tests in `understudy-build-lens` run headless against the system `wgpu` adapter and require a GPU or software Vulkan/Metal driver.
 

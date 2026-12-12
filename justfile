@@ -59,6 +59,11 @@ cpd:
 test:
     cargo nextest run --workspace --locked
 
+# Exercise the compiled CLI, TypeScript examples and media exports on a GPU.
+test-cli:
+    cargo build --locked --bin studio
+    node --test tests/*.test.mjs
+
 # Run Rust documentation tests.
 doctest:
     cargo test --workspace --doc --locked
