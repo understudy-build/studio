@@ -1,11 +1,11 @@
 use super::{Scene, plan::Sample};
-use crate::{CliError, build_contact_sheet, ensure_parent_dir, inspect};
-use image::{ImageFormat, Rgba, RgbaImage, imageops};
+use crate::{CliError, build_contact_sheet, ensure_parent_dir, inspect, save_png_fast};
+use image::{Rgba, RgbaImage, imageops};
 use std::{fmt::Write as _, fs, path::Path};
 use understudy_build_chrome::rasterize_svg;
-use understudy_build_lens::{Finish, GpuContext, StageEngine, Tone};
+use understudy_build_lens::{Finish, StageEngine, Tone};
 use understudy_build_qc::ContactSheetOptions;
-use understudy_build_stage::{MediaKind, classify_media_path, list_sequence_frames};
+use understudy_build_stage::{Assets, MediaKind, Stage, classify_media_path, list_sequence_frames};
 
 const CAPTION: u32 = 42;
 pub(super) struct Output<'a> {
@@ -78,43 +78,82 @@ fn protect(scene: &Scene, out: &Output<'_>) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(super) fn save(scene: &Scene, out: &Output<'_>) -> Result<(), CliError> {
+pub(super) const REVIEW_FINISH: Finish = Finish {
+    grain_strength: 0.01,
+    halation: 0.0,
+    vignette: 0.05,
+    tone: Tone::Neutral,
+};
+
+pub(super) fn review_render_scale(stage: &Stage) -> f32 {
+    let scale = (480. / f64::from(stage.width)).min(608. / f64::from(stage.height));
+    let w = (f64::from(stage.width) * scale).round();
+    let h = (f64::from(stage.height) * scale).round();
+    if scale < 1.0 && w >= 64.0 && h >= 64.0 {
+        scale as f32
+    } else {
+        1.0
+    }
+}
+
+pub(super) fn save_with_engine(
+    scene: &Scene,
+    out: &Output<'_>,
+    render_stage: &Stage,
+    render_assets: &Assets,
+    engine: &mut StageEngine,
+) -> Result<(), CliError> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     protect(scene, out)?;
     let stage = &scene.stage;
-    let finish = Finish {
-        grain_strength: 0.01,
-        halation: 0.0,
-        vignette: 0.05,
-        tone: Tone::Neutral,
-    };
-    let mut engine = StageEngine::new(GpuContext::new()?, stage, &scene.assets, finish)?;
     let frames: Vec<_> = out.samples.iter().map(|s| s.frame).collect();
-    let mut media = scene
-        .assets
-        .open_review_streams(stage.fps as f32, &frames)?;
+    let mut media = render_assets.open_review_streams(render_stage.fps as f32, &frames)?;
     let scale = (480. / f64::from(stage.width)).min(608. / f64::from(stage.height));
     let w = (f64::from(stage.width) * scale).round().max(1.) as u32;
     let h = (f64::from(stage.height) * scale).round().max(1.) as u32;
     let width = w.max(360);
-    let labels = captions(out, width)?;
-    let mut tiles = Vec::new();
-    for (i, s) in out.samples.iter().enumerate() {
-        let frame = scene.frame(s.frame);
-        media.for_each_update::<CliError, _>(frame.time, |slot, bytes| {
-            Ok(engine.update_image_rgba(slot, bytes)?)
-        })?;
-        let image = engine.render_image(&frame)?;
-        let thumb = if scale < 1. {
-            imageops::thumbnail(&image, w, h)
+    let (rendered, labels) = std::thread::scope(|scope| {
+        let cap_handle = scope.spawn(|| captions(out, width));
+        let mut rendered = Vec::with_capacity(out.samples.len());
+        for s in out.samples {
+            let ov = scene.motion.as_ref().and_then(|m| m.for_frame(s.frame));
+            let frame = render_stage.frame_with_override(s.frame, render_assets, ov);
+            media.for_each_update::<CliError, _>(frame.time, |slot, bytes| {
+                Ok(engine.update_image_rgba(slot, bytes)?)
+            })?;
+            rendered.push(engine.render_image(&frame)?);
+        }
+        let labels = cap_handle.join().map_err(|panic| {
+            CliError::Usage(format!("caption rasterizer panicked: {panic:?}"))
+        })??;
+        Ok::<_, CliError>((rendered, labels))
+    })?;
+    let tiles: Vec<RgbaImage> =
+        if rendered.len() <= 1 {
+            rendered
+                .iter()
+                .enumerate()
+                .map(|(i, image)| compose_tile(image, &labels, i as u32, w, h, width, scale))
+                .collect()
         } else {
-            imageops::resize(&image, w, h, imageops::FilterType::Triangle)
+            std::thread::scope(|scope| {
+                let labels_ref = &labels;
+                let mut handles = Vec::with_capacity(rendered.len());
+                for (i, image) in rendered.iter().enumerate() {
+                    handles.push(scope.spawn(move || {
+                        compose_tile(image, labels_ref, i as u32, w, h, width, scale)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().map_err(|panic| {
+                            CliError::Usage(format!("tile worker panicked: {panic:?}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?
         };
-        let mut tile = RgbaImage::from_pixel(width, h + CAPTION, Rgba([15, 16, 19, 255]));
-        imageops::replace(&mut tile, &thumb, i64::from((width - w) / 2), 0);
-        let strip = imageops::crop_imm(&labels, 0, i as u32 * CAPTION, width, CAPTION).to_image();
-        imageops::replace(&mut tile, &strip, 0, i64::from(h));
-        tiles.push(tile);
-    }
     let cols = (tiles.len() as f32).sqrt().ceil() as u32;
     let sheet = build_contact_sheet(
         &tiles,
@@ -125,18 +164,39 @@ pub(super) fn save(scene: &Scene, out: &Output<'_>) -> Result<(), CliError> {
         },
     )?;
     ensure_parent_dir(out.path)?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = out
         .path
-        .with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = fs::File::create_new(&tmp)?;
-    let result = sheet.write_to(&mut file, ImageFormat::Png);
-    drop(file);
-    if let Err(e) = result
-        .map_err(CliError::from)
-        .and_then(|()| Ok(fs::rename(&tmp, out.path)?))
-    {
+        .with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    let result = save_png_fast(&sheet, &tmp).and_then(|()| Ok(fs::rename(&tmp, out.path)?));
+    if let Err(e) = result {
         drop(fs::remove_file(tmp));
         return Err(e);
     }
     Ok(())
+}
+
+fn compose_tile(
+    image: &RgbaImage,
+    labels: &RgbaImage,
+    index: u32,
+    w: u32,
+    h: u32,
+    width: u32,
+    scale: f64,
+) -> RgbaImage {
+    let mut tile = RgbaImage::from_pixel(width, h + CAPTION, Rgba([15, 16, 19, 255]));
+    if image.dimensions() == (w, h) {
+        imageops::replace(&mut tile, image, i64::from((width - w) / 2), 0);
+    } else {
+        let thumb = if scale < 1. {
+            imageops::thumbnail(image, w, h)
+        } else {
+            imageops::resize(image, w, h, imageops::FilterType::Triangle)
+        };
+        imageops::replace(&mut tile, &thumb, i64::from((width - w) / 2), 0);
+    }
+    let strip = imageops::crop_imm(labels, 0, index * CAPTION, width, CAPTION).to_image();
+    imageops::replace(&mut tile, &strip, 0, i64::from(h));
+    tile
 }

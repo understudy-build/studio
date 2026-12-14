@@ -349,6 +349,16 @@ fn fit_media(src: &RgbaImage, target: (u32, u32), fit: MediaFit) -> RgbaImage {
     out
 }
 
+fn shared_system_fonts() -> std::sync::Arc<usvg::fontdb::Database> {
+    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    }))
+}
+
 /// Rasterizes an SVG document into an un-premultiplied `RgbaImage` of size `width` x `height`.
 ///
 /// # Errors
@@ -356,8 +366,10 @@ fn fit_media(src: &RgbaImage, target: (u32, u32), fit: MediaFit) -> RgbaImage {
 /// Returns [`ChromeError::Svg`] if `svg` fails to parse or [`ChromeError::PixmapAlloc`] if the
 /// requested dimensions cannot be allocated.
 pub fn rasterize_svg(svg: &str, width: u32, height: u32) -> Result<RgbaImage, ChromeError> {
-    let mut opt = usvg::Options::default();
-    opt.fontdb_mut().load_system_fonts();
+    let opt = usvg::Options {
+        fontdb: shared_system_fonts(),
+        ..usvg::Options::default()
+    };
     let tree = usvg::Tree::from_str(svg, &opt)?;
     let mut pixmap =
         Pixmap::new(width, height).ok_or(ChromeError::PixmapAlloc { width, height })?;

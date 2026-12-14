@@ -118,6 +118,7 @@ impl Session<'_> {
             && self.stage.height == stage.height
             && self.stage.background == stage.background
             && self.stage.surfaces.len() == stage.surfaces.len()
+            && self.assets.shader == assets.shader
             && self.assets.bindings == assets.bindings
             && self.assets.max_sprites() == assets.max_sprites()
             && self.assets.images.len() == assets.images.len()

@@ -261,26 +261,62 @@ pub fn build_contact_sheet(
     let mut sheet = RgbaImage::from_pixel(out_w, out_h, CONTACT_SHEET_BG);
     let first_dims = first.dimensions();
 
-    for (i, frame) in frames.iter().enumerate() {
-        if frame.width() == 0 || frame.height() == 0 {
-            continue;
-        }
-        let col = i as u32 % cols;
-        let row = i as u32 / cols;
-        let x = col * (tile_w + gap);
-        let y = row * (tile_h + gap);
-        let (dx, dy, fit_w, fit_h) =
-            fit_tile_rect(frame.dimensions(), first_dims, (tile_w, tile_h));
-        if frame.dimensions() == (fit_w, fit_h) {
-            sheet.copy_from(frame, x + dx, y + dy)?;
-        } else {
-            let resized =
-                image::imageops::resize(frame, fit_w, fit_h, image::imageops::FilterType::Triangle);
-            sheet.copy_from(&resized, x + dx, y + dy)?;
+    // Resize tiles in parallel across cores when building multi-frame sheets.
+    let tiles: Vec<Option<(u32, u32, Option<RgbaImage>)>> = if frames.len() <= 1 {
+        frames
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| prepare_tile(i, frame, first_dims, (cols, tile_w, tile_h, gap)))
+            .collect()
+    } else {
+        std::thread::scope(|s| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "spawn every tile resize worker before joining so tiles scale in parallel"
+            )]
+            let handles: Vec<_> = frames
+                .iter()
+                .enumerate()
+                .map(|(i, frame)| {
+                    s.spawn(move || prepare_tile(i, frame, first_dims, (cols, tile_w, tile_h, gap)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(None))
+                .collect()
+        })
+    };
+
+    for (frame, tile) in frames.iter().zip(tiles) {
+        if let Some((px, py, resized)) = tile {
+            let src = resized.as_ref().unwrap_or(frame);
+            sheet.copy_from(src, px, py)?;
         }
     }
 
     Ok(sheet)
+}
+
+fn prepare_tile(
+    index: usize,
+    frame: &RgbaImage,
+    first_dims: (u32, u32),
+    grid: (u32, u32, u32, u32),
+) -> Option<(u32, u32, Option<RgbaImage>)> {
+    if frame.width() == 0 || frame.height() == 0 {
+        return None;
+    }
+    let (cols, tile_w, tile_h, gap) = grid;
+    let col = index as u32 % cols;
+    let row = index as u32 / cols;
+    let x = col * (tile_w + gap);
+    let y = row * (tile_h + gap);
+    let (dx, dy, fit_w, fit_h) = fit_tile_rect(frame.dimensions(), first_dims, (tile_w, tile_h));
+    let resized = (frame.dimensions() != (fit_w, fit_h)).then(|| {
+        image::imageops::resize(frame, fit_w, fit_h, image::imageops::FilterType::Triangle)
+    });
+    Some((x + dx, y + dy, resized))
 }
 
 #[derive(Debug, Clone)]

@@ -100,6 +100,35 @@ export type Model = {
   material?: Material
   materials?: Record<string, Material>
 }
+export type Param =
+  | number
+  | ((time: number, frame: number) => number)
+  | number[]
+  | [number, number][]
+export type Compute = {
+  entry?: string
+  workgroups: [number, number, number]
+  stateFloats?: number
+  substeps?: number
+  warmupFrames?: number
+}
+export type ShaderOptions = {
+  entry?: string
+  compute?: Compute
+  params?: Param[]
+}
+export type Producer = {
+  command?: string[]
+  files?: string[]
+  resolution?: [number, number]
+  stateful?: boolean
+  warmup_frames?: number
+  pixel_format?: 'rgba8' | 'rgba16f'
+  dof?: boolean
+  tone?: 'neutral' | 'film'
+  halation?: number
+  params?: Record<string, Scalar | [number, number][]>
+}
 export type Texture = {
   src: string
   from?: number
@@ -108,6 +137,7 @@ export type Texture = {
   loop?: boolean
   edit?: Edit
   model?: Model
+  producer?: Producer
 }
 type Sound = {
   start_sec?: number
@@ -168,6 +198,16 @@ const field = <T>(frames: T[], get: (value: T) => number): Scalar => {
   const first = finite(get(frames[0]), 'track sample')
   if (frames.every((it) => get(it) === first)) return first
   return frames.map((value) => finite(get(value), 'track sample'))
+}
+function compileParam(param: Param, times: number[]): Scalar | [number, number][] {
+  if (typeof param === 'function') {
+    return field(
+      times.map((t, i) => ({ t, i })),
+      ({ t, i }) => param(t, i),
+    )
+  }
+  if (typeof param === 'number') return finite(param, 'param value')
+  return param
 }
 function xyz<T>(frames: T[], get: (value: T) => Vector) {
   return [0, 1, 2].map((axis) => field(frames, (it) => get(it)[axis]))
@@ -505,6 +545,8 @@ function createScene(settings: Settings, context: { last?: Pose; edits?: Record<
   const audio: Clip[] = []
   const overlays: ((times: number[], poses: Pose[]) => object)[] = []
   const cuts: number[] = []
+  const producers: ((times: number[]) => void)[] = []
+  let shaderSpec: ((times: number[]) => object) | null = null
   let background = style.background
   function register(name: string, config: Placement & { paint: Paint }) {
     if (!name.trim() || planes.has(name)) throw new Error('empty or duplicate subject name: ' + name)
@@ -555,6 +597,91 @@ function createScene(settings: Settings, context: { last?: Pose; edits?: Record<
   function vector(name: string, options: Stroke) {
     const { textures, size } = pathArt(options, { clock, settings })
     return register(name, { ...options, size, paint: { textures } })
+  }
+  function shader(src: string, options: ShaderOptions = {}) {
+    if (!src.trim()) throw new Error('shader src must be non-empty')
+    if (shaderSpec) throw new Error('scene can declare at most one shader pass')
+    if (options.params && options.params.length > 64)
+      throw new RangeError('at most 64 shader params are supported')
+    shaderSpec = (times) => ({
+      src,
+      ...(options.entry ? { entry: options.entry } : {}),
+      ...(options.compute
+        ? {
+            compute: {
+              ...(options.compute.entry ? { entry: options.compute.entry } : {}),
+              workgroups: options.compute.workgroups,
+              ...(options.compute.stateFloats !== undefined
+                ? { state_floats: options.compute.stateFloats }
+                : {}),
+              ...(options.compute.substeps !== undefined ? { substeps: options.compute.substeps } : {}),
+              ...(options.compute.warmupFrames !== undefined
+                ? { warmup_frames: options.compute.warmupFrames }
+                : {}),
+            },
+          }
+        : {}),
+      ...(options.params?.length
+        ? { params: options.params.map((p) => compileParam(p, times)) }
+        : {}),
+    })
+  }
+  function producer(
+    name: string,
+    options: Placement & {
+      src: string
+      command?: string[]
+      files?: string[]
+      resolution?: [number, number]
+      stateful?: boolean
+      warmupFrames?: number
+      pixelFormat?: 'rgba8' | 'rgba16f'
+      dof?: boolean
+      tone?: 'neutral' | 'film'
+      halation?: number
+      params?: Record<string, Param>
+    },
+  ) {
+    const {
+      src,
+      command,
+      files,
+      resolution,
+      stateful,
+      warmupFrames,
+      pixelFormat,
+      dof,
+      tone,
+      halation,
+      params,
+      ...placement
+    } = options
+    const config: Producer = {
+      ...(command ? { command } : {}),
+      ...(files?.length ? { files } : {}),
+      ...(resolution ? { resolution } : {}),
+      ...(stateful !== undefined ? { stateful } : {}),
+      ...(warmupFrames !== undefined ? { warmup_frames: warmupFrames } : {}),
+      ...(pixelFormat ? { pixel_format: pixelFormat } : {}),
+      ...(dof !== undefined ? { dof } : {}),
+      ...(tone ? { tone } : {}),
+      ...(halation !== undefined ? { halation } : {}),
+    }
+    const texture: Texture = { src, producer: config }
+    if (params) {
+      producers.push((times) => {
+        config.params = Object.fromEntries(
+          Object.entries(params).map(([k, v]) => [k, compileParam(v, times)]),
+        )
+      })
+    }
+    const defaultHeight = 3
+    const defaultSize: Point = [(width / height) * defaultHeight, defaultHeight]
+    return register(name, {
+      ...placement,
+      size: placement.size ?? defaultSize,
+      paint: { textures: [texture] },
+    })
   }
   function sound(src: string, options: When & Sound = {}) {
     const { at, after, delay, ...clip } = options
@@ -720,6 +847,7 @@ function createScene(settings: Settings, context: { last?: Pose; edits?: Record<
   function compile() {
     const times = clock.times(),
       { frames, camera } = rig.sample(times, cuts)
+    for (const finalize of producers) finalize(times)
     const stage = {
       width,
       height,
@@ -727,6 +855,7 @@ function createScene(settings: Settings, context: { last?: Pose; edits?: Record<
       duration_sec: times.length / fps,
       background,
       camera,
+      ...(shaderSpec ? { shader: shaderSpec(times) } : {}),
       surfaces: Array.from(planes.values(), (p) => p.compile(times)),
       overlay: overlays.map((fn) => fn(times, frames)),
       audio,
@@ -745,6 +874,8 @@ function createScene(settings: Settings, context: { last?: Pose; edits?: Record<
     clip,
     card,
     vector,
+    shader,
+    producer,
     sound,
     click,
     title,

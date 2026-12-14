@@ -7,6 +7,7 @@
 )]
 
 mod audio;
+mod daemon;
 mod diagnostics;
 mod init;
 mod inspect;
@@ -35,7 +36,7 @@ use understudy_build_chrome::{
 use understudy_build_device::{ChassisFinish, DeviceError, DeviceId, FrameSvgOptions};
 use understudy_build_lens::{
     CompanionConfig, Finish, GpuContext, HdriError, HdriImage, LensConfig, LensEngine, LensError,
-    PipeConfig, PipeEngine, StageEngine, Tone, YuvFormat, write_rgb24,
+    PipeConfig, PipeEngine, PipeFormat, StageEngine, Tone, YuvFormat, write_rgb24,
 };
 use understudy_build_optics::{
     EasingKind, HandheldSpec, OpticsError, ParamCurve, PhotoRecipe, PhotoRecipeOptions, ShotList,
@@ -136,6 +137,14 @@ enum CliTone {
     Neutral,
     /// Soft highlight shoulder, warm tint and lifted black.
     Film,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliPixelFormat {
+    /// Packed 8-bit sRGB RGBA (`width * height * 4` bytes).
+    Rgba8,
+    /// Packed IEEE 754 binary16 linear HDR RGBA (`width * height * 8` bytes; `.a` carries signed CoC for `--dof`).
+    Rgba16f,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -453,6 +462,9 @@ enum Commands {
         /// frames from stdin.
         #[arg(long)]
         input: Option<PathBuf>,
+        /// Raw packed RGBA8 or RGBA16F frame file (requires --width and --height).
+        #[arg(long, conflicts_with = "input")]
+        input_raw: Option<PathBuf>,
         /// Frame width in pixels (required when reading raw RGBA8 from stdin).
         #[arg(long)]
         width: Option<u32>,
@@ -461,6 +473,12 @@ enum Commands {
         height: Option<u32>,
         #[arg(long, default_value_t = 30)]
         fps: u32,
+        /// Raw stdin pixel layout: `rgba8` (sRGB, 4 bytes/px) or `rgba16f` (linear HDR + CoC, 8 bytes/px).
+        #[arg(long, value_enum, default_value_t = CliPixelFormat::Rgba8)]
+        pixel_format: CliPixelFormat,
+        /// Run optical half-resolution bokeh depth of field using signed CoC pixels in `.a` (requires `--pixel-format rgba16f`).
+        #[arg(long)]
+        dof: bool,
         /// Optional transparent RGBA PNG, frame sequence, or alpha video composited in sRGB after finish.
         #[arg(long)]
         overlay: Option<PathBuf>,
@@ -487,12 +505,22 @@ enum Commands {
         preset: CliPreset,
         #[arg(long, default_value_t = 14)]
         crf: u8,
+        /// Fail if the input stream ends with a different frame count than expected.
+        #[arg(long)]
+        expected_frames: Option<u32>,
         /// Run studio QC verification on the output MP4 immediately after encoding.
         #[arg(long)]
         qc: bool,
     },
     /// Verify an encoded MP4 with ffprobe, signalstats, tblend, and optional contact sheet.
     Qc(QcArgs),
+    /// Inspect or stop the background warm GPU and authoring daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: daemon::DaemonAction,
+    },
+    #[command(name = "__daemon", hide = true)]
+    InternalDaemon,
 }
 
 fn machine_output() -> bool {
@@ -503,6 +531,9 @@ fn machine_output() -> bool {
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(code) = daemon::try_dispatch() {
+        return code;
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(CliError::Reported) => std::process::ExitCode::FAILURE,
@@ -742,9 +773,12 @@ fn run() -> Result<(), CliError> {
         Commands::Pipe {
             json,
             input,
+            input_raw,
             width,
             height,
             fps,
+            pixel_format,
+            dof,
             overlay,
             audio,
             out,
@@ -757,35 +791,55 @@ fn run() -> Result<(), CliError> {
             encoder,
             preset,
             crf,
+            expected_frames,
             qc,
-        } => cmd_pipe(&PipeArgs {
-            json,
-            input,
-            width,
-            height,
-            fps,
-            overlay,
-            audio,
-            out,
-            web_out,
-            finish: Finish {
-                grain_strength: grain,
-                halation,
-                vignette,
-                tone: match tone {
-                    CliTone::Neutral => Tone::Neutral,
-                    CliTone::Film => Tone::Film,
+        } => {
+            let pipe_format = match (pixel_format, dof) {
+                (CliPixelFormat::Rgba8, false) => PipeFormat::Rgba8Srgb,
+                (CliPixelFormat::Rgba8, true) => {
+                    return Err(CliError::Usage(
+                        "--dof requires --pixel-format rgba16f so signed CoC can travel in alpha"
+                            .to_owned(),
+                    ));
+                }
+                (CliPixelFormat::Rgba16f, depth_of_field) => {
+                    PipeFormat::Rgba16Float { depth_of_field }
+                }
+            };
+            cmd_pipe(&PipeArgs {
+                json,
+                input,
+                input_raw,
+                width,
+                height,
+                fps,
+                format: pipe_format,
+                overlay,
+                audio,
+                out,
+                web_out,
+                finish: Finish {
+                    grain_strength: grain,
+                    halation,
+                    vignette,
+                    tone: match tone {
+                        CliTone::Neutral => Tone::Neutral,
+                        CliTone::Film => Tone::Film,
+                    },
                 },
-            },
-            chromatic_aberration,
-            encode: Encode {
-                encoder,
-                preset,
-                crf,
-            },
-            qc,
-        }),
+                chromatic_aberration,
+                encode: Encode {
+                    encoder,
+                    preset,
+                    crf,
+                },
+                expected_frames,
+                qc,
+            })
+        }
         Commands::Qc(args) => cmd_qc(args),
+        Commands::Daemon { action } => daemon::cmd_daemon(action),
+        Commands::InternalDaemon => daemon::serve(),
     }
 }
 
@@ -812,6 +866,21 @@ fn cmd_devices() {
 }
 
 const DEFAULT_SHEET_GAP_PX: u32 = 8;
+
+fn save_png_fast(img: &RgbaImage, path: &Path) -> Result<(), CliError> {
+    use image::ImageEncoder as _;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let file = File::create(path)?;
+    let writer = BufWriter::with_capacity(256 * 1024, file);
+    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+    encoder.write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(())
+}
 
 fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
     if let Some(parent) = path.parent()
@@ -854,7 +923,7 @@ fn save_contact_sheet(
 ) -> Result<RgbaImage, CliError> {
     let sheet = build_contact_sheet(frames, options)?;
     ensure_parent_dir(out)?;
-    sheet.save(out)?;
+    save_png_fast(&sheet, out)?;
     Ok(sheet)
 }
 
@@ -1621,7 +1690,7 @@ struct RenderArgs {
     raw: bool,
 }
 
-fn render_project(args: &RenderArgs) -> Result<(), CliError> {
+fn render_project_request(args: &RenderArgs) -> Result<serde_json::Value, CliError> {
     if args.page.is_some()
         || args.hdri.is_some()
         || args.desk_tex.is_some()
@@ -1639,11 +1708,15 @@ fn render_project(args: &RenderArgs) -> Result<(), CliError> {
         CliEncoder::X264 => "x264",
         CliEncoder::Videotoolbox => "videotoolbox",
     };
-    project::run(&serde_json::json!({
+    Ok(serde_json::json!({
         "action":"export", "path":args.shots, "out":args.out, "json":args.json,
         "args":args.selection, "scene":args.scene, "encoder":encoder,
         "speed":args.preset.as_str(), "crf":args.crf
     }))
+}
+
+fn render_project(args: &RenderArgs) -> Result<(), CliError> {
+    project::run(&render_project_request(args)?)
 }
 
 fn load_still_or_frame(
@@ -1778,10 +1851,11 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
         .transpose()?;
     let range = export.range();
     let total = range.len() as u32;
-    let progress = Progress {
+    let mut progress = Progress {
         json: args.json,
         start: t0,
         total: Some(total),
+        sink: None,
     };
     if args.raw || matches!(export, Export::Still { .. }) {
         let (mut engine, page_media) = build_engine(
@@ -1904,7 +1978,7 @@ fn cmd_render(args: RenderArgs) -> Result<(), CliError> {
 
     if engine.can_pack_yuv() && can_pack_yuv {
         let cameras: Vec<_> = range.map(|f| tl.frame(f)).collect::<Result<Vec<_>, _>>()?;
-        pipe_yuv(&mut ff, dims, progress, |on_frame| {
+        pipe_yuv(&mut ff, dims, &mut progress, |on_frame| {
             engine.render_stream_yuv_with(
                 cameras,
                 yuv_fmt,
@@ -2087,7 +2161,7 @@ fn spawn_ffmpeg(mp4_path: &Path, video: Video<'_>) -> Result<std::process::Child
 fn pipe_yuv<R>(
     ff: &mut std::process::Child,
     dims: (u32, u32),
-    progress: Progress,
+    progress: &mut Progress<'_>,
     render: R,
 ) -> Result<(), CliError>
 where
@@ -2193,10 +2267,11 @@ fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
         .selection
         .resolve(stage.total_frames(), args.out.as_deref())?;
     let range = export.range();
-    let progress = Progress {
+    let mut progress = Progress {
         json: args.json,
         start: t0,
         total: Some(range.len() as u32),
+        sink: None,
     };
     if args.out.is_none() && args.selection.has_bounds() {
         return Err(CliError::Usage("--from and --to require --out".into()));
@@ -2236,7 +2311,7 @@ fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
     };
     if let Export::Still { index, path } = export {
         ensure_parent_dir(path)?;
-        review.frame(index)?.save(path)?;
+        save_png_fast(&review.frame(index)?, path)?;
         progress.finish(path, 1);
         return Ok(());
     }
@@ -2267,7 +2342,7 @@ fn cmd_stage(args: &StageArgs) -> Result<(), CliError> {
             format: args.encode.yuv_format(),
             range,
             motion_path: args.motion.as_deref(),
-            progress,
+            progress: &mut progress,
         })?;
         let status = ff.wait()?;
         if !status.success() {
@@ -2308,7 +2383,7 @@ struct Review<'a> {
 }
 
 impl Review<'_> {
-    fn encode(&mut self, film: Film<'_>) -> Result<(), CliError> {
+    fn encode(&mut self, film: Film<'_, '_>) -> Result<(), CliError> {
         enum LiveMotion<'a> {
             None,
             Preloaded(&'a MotionTrack),
@@ -2387,7 +2462,7 @@ impl Review<'_> {
             .clone()
             .unwrap_or_else(|| base.join("review"));
         fs::create_dir_all(&dir)?;
-        let mut frames = Vec::new();
+        let mut rendered: Vec<(PathBuf, u32, RgbaImage)> = Vec::with_capacity(args.at.len());
         for &t in &args.at {
             if !t.is_finite() || t < 0.0 || t > self.stage.duration_sec {
                 return Err(CliError::Usage(format!(
@@ -2397,8 +2472,22 @@ impl Review<'_> {
             let index =
                 ((t * self.stage.fps as f32).round() as u32).min(self.stage.total_frames() - 1);
             let img = self.frame(index)?;
-            let path = dir.join(format!("t{t}.png"));
-            img.save(&path)?;
+            rendered.push((dir.join(format!("t{t}.png")), index, img));
+        }
+        // Encode all review PNGs in parallel across cores.
+        std::thread::scope(|s| -> Result<(), CliError> {
+            let handles: Vec<_> = rendered
+                .iter()
+                .map(|(path, _, img)| s.spawn(|| save_png_fast(img, path)))
+                .collect();
+            for handle in handles {
+                handle.join().map_err(|panic| {
+                    CliError::Usage(format!("PNG save worker panicked: {panic:?}"))
+                })??;
+            }
+            Ok(())
+        })?;
+        for (path, index, _) in &rendered {
             if args.json {
                 println!(
                     "{}",
@@ -2407,11 +2496,9 @@ impl Review<'_> {
             } else {
                 println!("{}", path.display());
             }
-            if args.contact_sheet.is_some() {
-                frames.push(img);
-            }
         }
         if let Some(path) = &args.contact_sheet {
+            let frames: Vec<RgbaImage> = rendered.into_iter().map(|(_, _, img)| img).collect();
             let opts = resolve_sheet_options(
                 frames.len(),
                 args.sheet_cols,
@@ -2462,12 +2549,12 @@ fn load_motion_track(path: Option<&Path>, stage: &Stage) -> Result<Option<Motion
     Ok(Some(track))
 }
 
-struct Film<'a> {
+struct Film<'a, 'b> {
     ff: &'a mut std::process::Child,
     format: YuvFormat,
     range: std::ops::Range<u32>,
     motion_path: Option<&'a Path>,
-    progress: Progress,
+    progress: &'a mut Progress<'b>,
 }
 
 fn transcode_web_mp4(mp4_path: &Path, web_path: &Path) -> Result<(), CliError> {
@@ -2509,9 +2596,11 @@ fn transcode_web_mp4(mp4_path: &Path, web_path: &Path) -> Result<(), CliError> {
 struct PipeArgs {
     json: bool,
     input: Option<PathBuf>,
+    input_raw: Option<PathBuf>,
     width: Option<u32>,
     height: Option<u32>,
     fps: u32,
+    format: PipeFormat,
     overlay: Option<PathBuf>,
     audio: Option<PathBuf>,
     out: PathBuf,
@@ -2519,13 +2608,17 @@ struct PipeArgs {
     finish: Finish,
     chromatic_aberration: bool,
     encode: Encode,
+    expected_frames: Option<u32>,
     qc: bool,
 }
 
-enum PipeFrameIter<'a> {
-    Stdin {
-        reader: BufReader<io::StdinLock<'a>>,
+enum PipeFrameIter {
+    Stdin(PipeStdinReader),
+    RawFile {
+        reader: BufReader<File>,
         frame_bytes: usize,
+        single_frame: bool,
+        done: bool,
     },
     Sequence {
         paths: Vec<PathBuf>,
@@ -2540,26 +2633,112 @@ enum PipeFrameIter<'a> {
     },
 }
 
-impl PipeFrameIter<'_> {
+struct PipeStdinReader {
+    rx: std::sync::mpsc::Receiver<Result<Option<Vec<u8>>, String>>,
+    recycle_tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PipeStdinReader {
+    fn spawn(frame_bytes: usize, single_frame: bool) -> Self {
+        let slots = if single_frame { 1 } else { 2 };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<Vec<u8>>, String>>(slots);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(slots);
+        for _ in 0..slots {
+            drop(recycle_tx.send(vec![0_u8; frame_bytes]));
+        }
+        let handle = std::thread::spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            while let Ok(mut buf) = recycle_rx.recv() {
+                let mut got = 0_usize;
+                let res = loop {
+                    match reader.read(&mut buf[got..]) {
+                        Ok(0) => {
+                            if got == 0 {
+                                break Ok(None);
+                            }
+                            break Err(format!(
+                                "truncated frame on stdin: expected {frame_bytes} bytes, got {got}"
+                            ));
+                        }
+                        Ok(n) => {
+                            got += n;
+                            if got == frame_bytes {
+                                break Ok(Some(buf));
+                            }
+                        }
+                        Err(e) => break Err(e.to_string()),
+                    }
+                };
+                let done = matches!(&res, Ok(None) | Err(_)) || single_frame;
+                if tx.send(res).is_err() || done {
+                    break;
+                }
+            }
+        });
+        Self {
+            rx,
+            recycle_tx: Some(recycle_tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn next_frame(&self) -> Result<Option<Vec<u8>>, CliError> {
+        match self.rx.recv() {
+            Ok(Ok(frame)) => Ok(frame),
+            Ok(Err(msg)) => Err(CliError::Usage(msg)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        if let Some(tx) = &self.recycle_tx {
+            drop(tx.try_send(buf));
+        }
+    }
+}
+
+impl Drop for PipeStdinReader {
+    fn drop(&mut self) {
+        self.recycle_tx.take();
+        if let Some(handle) = self.handle.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+impl PipeFrameIter {
     fn next_rgba(&mut self) -> Result<Option<Vec<u8>>, CliError> {
         match self {
-            Self::Stdin {
+            Self::Stdin(reader) => reader.next_frame(),
+            Self::RawFile {
                 reader,
                 frame_bytes,
+                single_frame,
+                done,
             } => {
+                if *done {
+                    return Ok(None);
+                }
                 let mut buf = vec![0_u8; *frame_bytes];
                 let mut got = 0_usize;
                 while got < *frame_bytes {
-                    let n = reader.read(&mut buf[got..])?;
-                    if n == 0 {
-                        if got == 0 {
-                            return Ok(None);
+                    match reader.read(&mut buf[got..])? {
+                        0 => {
+                            *done = true;
+                            if got == 0 {
+                                return Ok(None);
+                            }
+                            return Err(CliError::Usage(format!(
+                                "truncated raw frame: expected {frame_bytes} bytes, got {got}"
+                            )));
                         }
-                        return Err(CliError::Usage(format!(
-                            "truncated RGBA frame on stdin: expected {frame_bytes} bytes, got {got}"
-                        )));
+                        n => got += n,
                     }
-                    got += n;
+                }
+                if *single_frame {
+                    *done = true;
                 }
                 Ok(Some(buf))
             }
@@ -2609,32 +2788,75 @@ impl PipeFrameIter<'_> {
             }
         }
     }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        if let Self::Stdin(reader) = self {
+            reader.recycle(buf);
+        }
+    }
 }
 
-struct OpenedPipe<'a> {
-    frames: PipeFrameIter<'a>,
+struct OpenedPipe {
+    frames: PipeFrameIter,
     dims: (u32, u32),
     total: Option<u32>,
 }
 
-fn open_pipe_input<'a>(args: &PipeArgs, stdin: &'a io::Stdin) -> Result<OpenedPipe<'a>, CliError> {
+fn open_raw_pipe_input(
+    raw_path: &Path,
+    args: &PipeArgs,
+    single_frame: bool,
+) -> Result<OpenedPipe, CliError> {
+    let (Some(w), Some(h)) = (args.width, args.height) else {
+        return Err(CliError::Usage(
+            "reading raw frames from --input-raw requires --width and --height".to_owned(),
+        ));
+    };
+    let frame_bytes = (w as usize) * (h as usize) * args.format.bytes_per_pixel();
+    let file = File::open(raw_path)?;
+    let len = file.metadata().ok().map(|m| m.len() as usize);
+    let total = if single_frame {
+        Some(1)
+    } else {
+        len.filter(|l| frame_bytes > 0 && l.is_multiple_of(frame_bytes))
+            .map(|l| (l / frame_bytes) as u32)
+    };
+    Ok(OpenedPipe {
+        frames: PipeFrameIter::RawFile {
+            reader: BufReader::new(file),
+            frame_bytes,
+            single_frame,
+            done: false,
+        },
+        dims: (w, h),
+        total,
+    })
+}
+
+fn open_pipe_input(args: &PipeArgs, single_frame: bool) -> Result<OpenedPipe, CliError> {
     let fps = args.fps.clamp(1, 240);
+    if let Some(raw_path) = args.input_raw.as_deref() {
+        return open_raw_pipe_input(raw_path, args, single_frame);
+    }
     let Some(input) = args.input.as_deref().filter(|p| p.as_os_str() != "-") else {
         let (Some(w), Some(h)) = (args.width, args.height) else {
             return Err(CliError::Usage(
-                "reading raw RGBA8 from stdin requires --width and --height".to_owned(),
+                "reading raw frames from stdin requires --width and --height".to_owned(),
             ));
         };
-        let frame_bytes = (w as usize) * (h as usize) * 4;
+        let frame_bytes = (w as usize) * (h as usize) * args.format.bytes_per_pixel();
         return Ok(OpenedPipe {
-            frames: PipeFrameIter::Stdin {
-                reader: BufReader::with_capacity(frame_bytes.min(8 * 1024 * 1024), stdin.lock()),
-                frame_bytes,
-            },
+            frames: PipeFrameIter::Stdin(PipeStdinReader::spawn(frame_bytes, single_frame)),
             dims: (w, h),
-            total: None,
+            total: single_frame.then_some(1),
         });
     };
+    if !matches!(args.format, PipeFormat::Rgba8Srgb) {
+        return Err(CliError::Usage(
+            "--pixel-format rgba16f is only supported when reading raw frames from stdin"
+                .to_owned(),
+        ));
+    }
     match classify_media_path(input) {
         MediaKind::Sequence => {
             let paths = list_sequence_frames(input)?;
@@ -2704,12 +2926,15 @@ fn cmd_pipe(args: &PipeArgs) -> Result<(), CliError> {
         )));
     }
     let t0 = Instant::now();
-    let stdin = io::stdin();
+    let is_png = args
+        .out
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     let OpenedPipe {
         frames: mut input_iter,
         dims,
         total: planned_total,
-    } = open_pipe_input(args, &stdin)?;
+    } = open_pipe_input(args, is_png)?;
     let fps = args.fps as f32;
     let mut overlay_feed = args
         .overlay
@@ -2717,32 +2942,85 @@ fn cmd_pipe(args: &PipeArgs) -> Result<(), CliError> {
         .map(|p| OverlayFeed::open(p, fps))
         .transpose()?;
 
+    if is_png {
+        let mut engine = PipeEngine::new(
+            GpuContext::new()?,
+            PipeConfig {
+                width: dims.0,
+                height: dims.1,
+                format: args.format,
+                finish: args.finish,
+                chromatic_aberration: args.chromatic_aberration,
+            },
+        )?;
+        if let Some(ov) = &mut overlay_feed
+            && let Some(frame) = ov.next_frame(0.0)?
+        {
+            engine.update_overlay_rgba(frame.rgba, frame.dims)?;
+        }
+        let Some(frame_bytes) = input_iter.next_rgba()? else {
+            return Err(CliError::Usage(
+                "no RGBA frames received by pipe".to_owned(),
+            ));
+        };
+        let finished = engine.render_rgba(0, &frame_bytes)?;
+        input_iter.recycle(frame_bytes);
+        ensure_parent_dir(&args.out)?;
+        let img = RgbaImage::from_raw(dims.0, dims.1, finished)
+            .ok_or_else(|| CliError::Usage("rendered RGBA buffer size mismatch".to_owned()))?;
+        save_png_fast(&img, &args.out)?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "still",
+                    "out": args.out,
+                    "width": dims.0,
+                    "height": dims.1,
+                    "elapsed_ms": t0.elapsed().as_millis(),
+                })
+            );
+        }
+        return Ok(());
+    }
+
     let can_pack_yuv =
         dims.0 >= 32 && dims.1 >= 32 && dims.0.is_multiple_of(8) && dims.1.is_multiple_of(2);
     let yuv_fmt = args.encode.yuv_format();
-    let mut ff = spawn_ffmpeg(
-        &args.out,
-        Video {
-            dims,
-            fps: args.fps,
-            encode: args.encode,
-            yuv_input: can_pack_yuv,
-            audio: Mix {
-                bed: args.audio.as_deref(),
-                scene: None,
+    let (ff_res, gpu_res) = std::thread::scope(|s| {
+        let gpu_handle = s.spawn(GpuContext::new);
+        let ff_res = spawn_ffmpeg(
+            &args.out,
+            Video {
+                dims,
+                fps: args.fps,
+                encode: args.encode,
+                yuv_input: can_pack_yuv,
+                audio: Mix {
+                    bed: args.audio.as_deref(),
+                    scene: None,
+                },
             },
-        },
-    )?;
+        );
+        let gpu_res = gpu_handle
+            .join()
+            .unwrap_or_else(|_| Err(LensError::NoAdapter));
+        (ff_res, gpu_res)
+    });
+    let mut ff = ff_res?;
 
-    let mut engine = match PipeEngine::new(
-        GpuContext::new()?,
-        PipeConfig {
-            width: dims.0,
-            height: dims.1,
-            finish: args.finish,
-            chromatic_aberration: args.chromatic_aberration,
-        },
-    ) {
+    let mut engine = match gpu_res.and_then(|gpu| {
+        PipeEngine::new(
+            gpu,
+            PipeConfig {
+                width: dims.0,
+                height: dims.1,
+                format: args.format,
+                finish: args.finish,
+                chromatic_aberration: args.chromatic_aberration,
+            },
+        )
+    }) {
         Ok(e) => e,
         Err(err) => {
             drop(ff.kill());
@@ -2754,44 +3032,87 @@ fn cmd_pipe(args: &PipeArgs) -> Result<(), CliError> {
         engine.enable_overlay();
     }
 
-    let progress = Progress {
+    let mut progress = Progress {
         json: args.json,
         start: t0,
         total: planned_total,
+        sink: None,
     };
     let mut frame_count = 0_u32;
     if engine.can_pack_yuv() && can_pack_yuv {
         let mut read_err: Option<CliError> = None;
-        let stream_items = std::iter::from_fn(|| match input_iter.next_rgba() {
-            Ok(Some(rgba)) => {
-                let idx = frame_count;
-                frame_count += 1;
-                Some((idx, rgba))
-            }
-            Ok(None) => None,
-            Err(err) => {
-                read_err = Some(err);
-                None
-            }
+        let recycle_ref = &input_iter;
+        let stream_items = std::iter::from_fn(|| match recycle_ref {
+            PipeFrameIter::Stdin(reader) => match reader.next_frame() {
+                Ok(Some(buf)) => {
+                    let idx = frame_count;
+                    frame_count += 1;
+                    Some((idx, std::cell::RefCell::new(Some(buf))))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    read_err = Some(err);
+                    None
+                }
+            },
+            PipeFrameIter::RawFile { .. }
+            | PipeFrameIter::Sequence { .. }
+            | PipeFrameIter::Video { .. } => None,
         });
-        pipe_yuv(&mut ff, dims, progress, |on_frame| {
-            engine.render_stream_yuv_with(
-                stream_items,
-                yuv_fmt,
-                |updater, (idx, rgba)| {
-                    updater.upload_rgba(rgba)?;
-                    if let Some(ov) = &mut overlay_feed
-                        && let Some(frame) = ov
-                            .next_frame(*idx as f32 / fps)
-                            .map_err(|e| LensError::TextureUpdate(e.to_string()))?
-                    {
-                        updater.update_overlay_rgba(frame.rgba, frame.dims)?;
-                    }
-                    Ok(*idx)
-                },
-                on_frame,
-            )
-        })?;
+        if matches!(input_iter, PipeFrameIter::Stdin(_)) {
+            pipe_yuv(&mut ff, dims, &mut progress, |on_frame| {
+                engine.render_stream_yuv_with(
+                    stream_items,
+                    yuv_fmt,
+                    |updater, (idx, cell)| {
+                        let buf = cell.borrow_mut().take().unwrap_or_default();
+                        let res = updater.upload_frame(&buf);
+                        recycle_ref.recycle(buf);
+                        res?;
+                        if let Some(ov) = &mut overlay_feed
+                            && let Some(frame) = ov
+                                .next_frame(*idx as f32 / fps)
+                                .map_err(|e| LensError::TextureUpdate(e.to_string()))?
+                        {
+                            updater.update_overlay_rgba(frame.rgba, frame.dims)?;
+                        }
+                        Ok(*idx)
+                    },
+                    on_frame,
+                )
+            })?;
+        } else {
+            let file_items = std::iter::from_fn(|| match input_iter.next_rgba() {
+                Ok(Some(rgba)) => {
+                    let idx = frame_count;
+                    frame_count += 1;
+                    Some((idx, rgba))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    read_err = Some(err);
+                    None
+                }
+            });
+            pipe_yuv(&mut ff, dims, &mut progress, |on_frame| {
+                engine.render_stream_yuv_with(
+                    file_items,
+                    yuv_fmt,
+                    |updater, (idx, frame_bytes)| {
+                        updater.upload_frame(frame_bytes)?;
+                        if let Some(ov) = &mut overlay_feed
+                            && let Some(frame) = ov
+                                .next_frame(*idx as f32 / fps)
+                                .map_err(|e| LensError::TextureUpdate(e.to_string()))?
+                        {
+                            updater.update_overlay_rgba(frame.rgba, frame.dims)?;
+                        }
+                        Ok(*idx)
+                    },
+                    on_frame,
+                )
+            })?;
+        }
         if let Some(err) = read_err {
             return Err(err);
         }
@@ -2811,6 +3132,7 @@ fn cmd_pipe(args: &PipeArgs) -> Result<(), CliError> {
                 engine.update_overlay_rgba(frame.rgba, frame.dims)?;
             }
             let finished = engine.render_rgba(idx, &rgba)?;
+            input_iter.recycle(rgba);
             write_rgb24(&finished, &mut rgb_scratch, &mut writer)?;
             progress.update(idx, frame_count);
         }
@@ -2823,6 +3145,15 @@ fn cmd_pipe(args: &PipeArgs) -> Result<(), CliError> {
         return Err(CliError::Usage(
             "no RGBA frames received by pipe".to_owned(),
         ));
+    }
+    if let Some(expected) = args.expected_frames
+        && frame_count != expected
+    {
+        drop(ff.kill());
+        drop(ff.wait());
+        return Err(CliError::Usage(format!(
+            "pipe received {frame_count} frames, expected {expected}"
+        )));
     }
     let status = ff.wait()?;
     if !status.success() {

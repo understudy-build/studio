@@ -199,16 +199,19 @@ pub(crate) struct PostChain {
     finish: Finish,
     ca_strength: f32,
 
+    scene_col_tex: wgpu::Texture,
     target: wgpu::TextureView,
     scene_col_full_view: wgpu::TextureView,
     dof_half_view: wgpu::TextureView,
     lin_sampler: wgpu::Sampler,
-    downsample_pipeline: wgpu::ComputePipeline,
+    downsample_bgl: wgpu::BindGroupLayout,
+    downsample_pipeline: OnceLock<wgpu::ComputePipeline>,
     downsample_bg: wgpu::BindGroup,
-    dof_half_pipeline: wgpu::ComputePipeline,
+    dof_half_bgl: wgpu::BindGroupLayout,
+    dof_half_pipeline: OnceLock<wgpu::ComputePipeline>,
     dof_half_ubuf: wgpu::Buffer,
     dof_half_bg: wgpu::BindGroup,
-    finish_rgba_pipeline: wgpu::RenderPipeline,
+    finish_rgba_pipeline: OnceLock<wgpu::RenderPipeline>,
     finish_rgba_bgl: wgpu::BindGroupLayout,
     finish_rgba_ubuf: wgpu::Buffer,
     finish_rgba_bg: wgpu::BindGroup,
@@ -272,7 +275,8 @@ impl PostChain {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING,
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -318,11 +322,7 @@ impl PostChain {
             mapped_at_creation: false,
         });
 
-        // Single-pass compute mipmap downsampler (mip0 -> mips 1..5)
-        let downsample_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("downsample-mips-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::DOWNSAMPLE_MIPS_WGSL.into()),
-        });
+        // Single-pass compute mipmap downsampler (mip0 -> mips 1..5), compiled lazily on first use.
         let downsample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("downsample-bgl"),
             entries: &[
@@ -334,20 +334,6 @@ impl PostChain {
                 storage_tex_entry(5, wgpu::TextureFormat::Rgba16Float),
             ],
         });
-        let downsample_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("downsample-pl"),
-            bind_group_layouts: &[Some(&downsample_bgl)],
-            immediate_size: 0,
-        });
-        let downsample_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("downsample-mips"),
-                layout: Some(&downsample_pl),
-                module: &downsample_shader,
-                entry_point: Some("downsample"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
         let downsample_entries: Vec<wgpu::BindGroupEntry<'_>> = mip_views
             .iter()
             .enumerate()
@@ -362,11 +348,7 @@ impl PostChain {
             entries: &downsample_entries,
         });
 
-        // Half-resolution compute optical DoF -> dof_half_tex
-        let dof_half_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("dof-half-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::DOF_HALF_WGSL.into()),
-        });
+        // Half-resolution compute optical DoF -> dof_half_tex, compiled lazily on first use.
         let dof_half_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dof-half-bgl"),
             entries: &[
@@ -375,19 +357,6 @@ impl PostChain {
                 samp_entry(2, wgpu::ShaderStages::COMPUTE),
                 storage_tex_entry(3, wgpu::TextureFormat::Rgba16Float),
             ],
-        });
-        let dof_half_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("dof-half-pl"),
-            bind_group_layouts: &[Some(&dof_half_bgl)],
-            immediate_size: 0,
-        });
-        let dof_half_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("dof-half-pipeline"),
-            layout: Some(&dof_half_pl),
-            module: &dof_half_shader,
-            entry_point: Some("dof_half"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
         });
         let dof_half_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("dof-half-bg"),
@@ -412,11 +381,7 @@ impl PostChain {
             ],
         });
 
-        // RGBA single-frame path: composite + halation + film finish -> final_tex
-        let finish_rgba_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("finish-rgba-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(shaders::FINISH_RGBA_WGSL.into()),
-        });
+        // RGBA single-frame path: composite + halation + film finish -> final_tex (compiled lazily).
         let finish_rgba_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("finish-rgba-bgl"),
             entries: &[
@@ -427,17 +392,6 @@ impl PostChain {
                 tex_entry(4, wgpu::ShaderStages::FRAGMENT, false),
             ],
         });
-        let finish_rgba_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("finish-rgba-pl"),
-            bind_group_layouts: &[Some(&finish_rgba_bgl)],
-            immediate_size: 0,
-        });
-        let finish_rgba_pipeline = make_simple_pipeline(
-            device,
-            &finish_rgba_pl,
-            &finish_rgba_shader,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
         let finish_rgba_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("finish-rgba-bg"),
             layout: &finish_rgba_bgl,
@@ -478,16 +432,19 @@ impl PostChain {
             half_height: half_h,
             finish,
             ca_strength: DEFAULT_CA_STRENGTH,
+            scene_col_tex,
             target,
             scene_col_full_view,
             dof_half_view,
             lin_sampler: lin_sampler.clone(),
-            downsample_pipeline,
+            downsample_bgl,
+            downsample_pipeline: OnceLock::new(),
             downsample_bg,
-            dof_half_pipeline,
+            dof_half_bgl,
+            dof_half_pipeline: OnceLock::new(),
             dof_half_ubuf,
             dof_half_bg,
-            finish_rgba_pipeline,
+            finish_rgba_pipeline: OnceLock::new(),
             finish_rgba_bgl,
             finish_rgba_ubuf,
             finish_rgba_bg,
@@ -564,6 +521,10 @@ impl PostChain {
         }
     }
 
+    pub(crate) const fn scene_texture(&self) -> &wgpu::Texture {
+        &self.scene_col_tex
+    }
+
     pub(crate) const fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -585,14 +546,79 @@ impl PostChain {
         queue.write_buffer(&self.dof_half_ubuf, 0, bytemuck::bytes_of(&dof_u));
     }
 
-    fn encode_mips_and_dof(&self, enc: &mut wgpu::CommandEncoder, frame: FrameInfo) {
+    fn downsample_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.downsample_pipeline.get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("downsample-mips-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::DOWNSAMPLE_MIPS_WGSL.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("downsample-pl"),
+                bind_group_layouts: &[Some(&self.downsample_bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("downsample-mips"),
+                layout: Some(&pl),
+                module: &shader,
+                entry_point: Some("downsample"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        })
+    }
+
+    fn dof_half_pipeline(&self, device: &wgpu::Device) -> &wgpu::ComputePipeline {
+        self.dof_half_pipeline.get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("dof-half-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::DOF_HALF_WGSL.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("dof-half-pl"),
+                bind_group_layouts: &[Some(&self.dof_half_bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dof-half-pipeline"),
+                layout: Some(&pl),
+                module: &shader,
+                entry_point: Some("dof_half"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        })
+    }
+
+    fn finish_rgba_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.finish_rgba_pipeline.get_or_init(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("finish-rgba-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(shaders::FINISH_RGBA_WGSL.into()),
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("finish-rgba-pl"),
+                bind_group_layouts: &[Some(&self.finish_rgba_bgl)],
+                immediate_size: 0,
+            });
+            make_simple_pipeline(device, &pl, &shader, wgpu::TextureFormat::Rgba8Unorm)
+        })
+    }
+
+    fn encode_mips_and_dof(
+        &self,
+        device: &wgpu::Device,
+        enc: &mut wgpu::CommandEncoder,
+        frame: FrameInfo,
+    ) {
         // Halation also samples the pyramid, including on frames without optical blur.
         if frame.depth_of_field || self.finish.halation > 0.0 {
+            let pipeline = self.downsample_pipeline(device);
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("downsample-mips-pass"),
                 timestamp_writes: None,
             });
-            cp.set_pipeline(&self.downsample_pipeline);
+            cp.set_pipeline(pipeline);
             cp.set_bind_group(0, &self.downsample_bg, &[]);
             cp.dispatch_workgroups(
                 self.half_width.div_ceil(16),
@@ -601,11 +627,12 @@ impl PostChain {
             );
         }
         if frame.depth_of_field {
+            let pipeline = self.dof_half_pipeline(device);
             let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("dof-half-pass"),
                 timestamp_writes: None,
             });
-            cp.set_pipeline(&self.dof_half_pipeline);
+            cp.set_pipeline(pipeline);
             cp.set_bind_group(0, &self.dof_half_bg, &[]);
             cp.dispatch_workgroups(
                 self.half_width.div_ceil(16),
@@ -645,7 +672,8 @@ impl PostChain {
             label: Some("lens-rgba-enc"),
         });
         scene(&mut enc, &self.target);
-        self.encode_mips_and_dof(&mut enc, frame);
+        self.encode_mips_and_dof(device, &mut enc, frame);
+        let finish_rgba_pipeline = self.finish_rgba_pipeline(device);
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("finish-rgba-pass"),
@@ -663,7 +691,7 @@ impl PostChain {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            rp.set_pipeline(&self.finish_rgba_pipeline);
+            rp.set_pipeline(finish_rgba_pipeline);
             rp.set_bind_group(0, &self.finish_rgba_bg, &[]);
             rp.draw(0..3, 0..1);
         };
@@ -819,7 +847,7 @@ impl PostChain {
                 _pad2: 0.0,
             };
             queue.write_buffer(&packer.ubuf, 0, bytemuck::bytes_of(&pack_u));
-            self.encode_mips_and_dof(&mut enc, frame);
+            self.encode_mips_and_dof(device, &mut enc, frame);
             {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("finish-pack-yuv-pass"),

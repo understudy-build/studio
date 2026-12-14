@@ -98,7 +98,7 @@ pub(super) fn capabilities(json: bool) -> Result<(), CliError> {
     cli.build();
     let commands: Vec<_> = cli
         .get_subcommands()
-        .filter(|cmd| cmd.get_name() != "help")
+        .filter(|cmd| cmd.get_name() != "help" && !cmd.is_hide_set())
         .map(describe)
         .collect();
     let report = json!({
@@ -110,7 +110,7 @@ pub(super) fn capabilities(json: bool) -> Result<(), CliError> {
             "cameras":["wide","macro","orbit"],
             "effects":["click","whoosh","chime","shutter","note"]
         },
-        "events":["scene","done","error"],"surfaces":["color","image","video","sequence","obj"],
+        "events":["scene","done","error"],"surfaces":["color","image","video","sequence","obj","producer","shader"],
         "overlays":["text","rect","image","cursor","ripple","spotlight","layer"],
         "finish":["neutral","film"],"audio":["music","voice","effects"],
         "time":{"first_frame":0,"end":"exclusive","unit":"seconds"}
@@ -143,6 +143,9 @@ pub(super) fn error(err: &CliError) -> Value {
         }
         CliError::Stage(StageError::InvalidOverlay { index, .. }) => {
             ("invalid_overlay", Some(format!("/overlay/{index}")))
+        }
+        CliError::Stage(StageError::InvalidShader { .. } | StageError::Shader { .. }) => {
+            ("invalid_shader", Some("/shader".to_owned()))
         }
         CliError::Stage(
             StageError::InvalidSurface { surface, .. } | StageError::UnorderedTextures { surface },

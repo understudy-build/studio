@@ -57,8 +57,42 @@ All three rounds produced identical decoded video and audio for the full movie a
 
 A separate check rendered seven intervals across three colored shots in draft and export modes with both encoders. All 28 outputs decoded to the expected frame count and color sequence. A mix of short and long H.264 shots can change how far decoding runs ahead of presentation. Studio now keeps a continuous decode clock through those joins.
 
+## Warm daemon
+
+On Unix platforms, `studio` transparently auto-spawns a per-binary background daemon so repeated interactive commands avoid cold GPU initialization, shader compilation, system font scanning, and Node 24 startup:
+
+```sh
+studio daemon status --json
+studio daemon stop
+STUDIO_NO_DAEMON=1 studio export film.ts --frame 10 -o still.png
+```
+
+- Each executable binary gets its own Unix socket hashed from canonical path, mtime, and length. Rebuilding `studio` starts a fresh daemon automatically.
+- The daemon pre-warms one `GpuContext`, keeps bounded LRU caches of compiled `StageEngine` (up to 4, invalidated whenever stage JSON or referenced asset/WGSL `(mtime, len)` changes) and `PipeEngine` (up to 4) pipelines, and keeps one Node 24 worker alive with per-request ESM cache-busting and `(mtime, size)`-memoized `ffprobe`.
+- Set `STUDIO_NO_DAEMON=1` to bypass the daemon. Set `STUDIO_DAEMON_IDLE_SEC` (default `120`) to change the idle shutdown timeout. Streaming commands (`--watch`, `mcp`, `--motion -`, stdin `pipe`) always run directly in the foreground process.
+
+Medians at 1920 × 1080 on Apple Silicon (Metal, Node 24, release build, 3 cold vs 5 warm runs):
+
+| Operation | Cold (`STUDIO_NO_DAEMON=1`) | Warm (daemon) |
+| --- | ---: | ---: |
+| `inspect film.ts` | 101.0 ms | 6.6 ms |
+| `explain film.ts` | 101.0 ms | 7.0 ms |
+| `review film.ts --report-only` | 105.7 ms | 10.2 ms |
+| `review stage` (1080p sheet) | 73.1 ms | 29.5 ms |
+| `review film.ts` (1080p sheet) | 151.4 ms | 35.4 ms |
+| `stage --frame 10` (1080p WGSL) | 41.4 ms | 18.4 ms |
+| `stage --at 4x + contact sheet` | 75.6 ms | 35.7 ms |
+| `export film.ts --frame 10` | 110.1 ms | 13.1 ms |
+| `pipe --input-raw` (`rgba16f` + DoF still) | 37.0 ms | 12.5 ms |
+| `export` cached MP4 | 163.3 ms | 9.7 ms |
+| `diff film.ts --retime` | 104.9 ms | 6.8 ms |
+
 ## Where the time goes
 
+- The warm daemon holds the GPU device, compiled `StageEngine`/`PipeEngine` pipelines, and Node 24 worker across invocations; system fonts load once per process into a shared `fontdb` instead of rescanning on every SVG or review caption.
+- `PostChain` compiles downsample, half-resolution DoF, and RGBA finish pipelines lazily only when a frame uses them. Pure-shader stages with no surfaces or overlays skip raster pipelines and intermediate targets entirely, and stateful compute substeps batch into one compute pass while resuming forward jumps without replaying from frame 0.
+- `studio review` runs all geometry and text diagnostics at full stage resolution, then renders contact-sheet tiles directly at native tile size (up to 480 × 608) while rasterizing captions and compositing tiles in parallel. `stage --at --contact-sheet` writes individual PNGs and builds the sheet concurrently.
+- Single full-frame external producer scenes stream straight into `studio pipe` via fd-to-fd handoff (or directly into the warm `PipeEngine` via `--input-raw` for stills), avoiding intermediate encode/decode round-trips.
 - A range keeps the scene clock. The renderer draws only the requested picture interval. The mixer keeps enough context for fades, ducking and normalization, then cuts the mastered track at sample boundaries. A short cold excerpt can still spend most of its time on sound.
 - The GPU skips depth-of-field work on sharp frames. A static surface can stay on screen as a cursor moves over it. In five paired runs on the 4K demo, drawing and delivering 120 frames to a byte sink took 365 ms, down from 465 ms. Including x264 ultrafast, the median moved from 899 to 873 ms. Encoder time limits the improvement on that workload.
 - At 3840 × 2160, a single-channel blur target saves 47.5 MiB. Allocating only the requested output buffers avoids another 59.3 MiB for stills or 63.3 MiB for movies. These figures describe GPU resource sizes. They exclude driver overhead and other allocations.

@@ -24,6 +24,9 @@ pub struct FrameOverride {
     /// Per-surface overrides keyed by surface `name`.
     #[serde(default)]
     pub surfaces: BTreeMap<String, SurfaceOverride>,
+    /// Optional per-frame override of scalar shader parameters (`studio.params`).
+    #[serde(default)]
+    pub shader_params: Option<Vec<f32>>,
 }
 
 /// Optional camera transform overrides for a single frame.

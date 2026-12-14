@@ -94,6 +94,36 @@ film.scene('pair', ({ card, align, camera, hold }) => {
 
 `vector('Line', { path: 'M 5 5 L 95 5', viewBox: [0, 0, 100, 10], weight: 3, draw: { length: 90, duration: 0.7 } })` draws a stroke over time. Give the path length in viewBox units. Animated strokes use up to 48 steps of inline SVG at 240 pixels on the longest side to bound texture memory. Static paths also support a fill. For detailed artwork, use `screen` with a local SVG or an encoded SVG data URL.
 
+## Run a WGSL shader or external producer
+
+Attach a native WGSL shader pass directly to a scene, or drive an external WebGL/WebGPU/native producer from Studio's camera and marks:
+
+```ts
+film.scene('clouds', ({ shader, mark, hold }) => {
+  const peak = mark('peak', { at: 0.6 })
+  shader('cloud.wgsl', {
+    params: [(t) => 0.2 + 0.8 * Math.min(1, t / Math.max(0.1, peak.at))],
+    compute: { workgroups: [16, 1, 1], stateFloats: 1024, substeps: 4, warmupFrames: 4 },
+  })
+  hold(2)
+})
+
+film.scene('sim', ({ producer, camera, hold }) => {
+  const sim = producer('CloudSim', {
+    src: 'engine.mjs',
+    resolution: [1280, 720],
+    pixelFormat: 'rgba16f',
+    dof: true,
+    tone: 'film',
+    params: { density: (t) => 0.4 + 0.4 * t },
+  })
+  camera.frame(sim)
+  hold(2)
+})
+```
+
+Read [custom engines](engines.md) for the WGSL `Studio` uniform layout, stateful compute rules, `STUDIO_REQUEST`/`STUDIO_REGIONS` producer protocol, and direct `studio pipe` HDR streaming.
+
 ## Cut footage and mix sound
 
 `clip('Beach', { src: 'beach.mp4', in: 1, out: 5, speed: 2, sound: { bus: 'effects' } })` plays two seconds from the start of the scene and trims its sound to match. The default plane is 16:9. Set `size` for other source shapes. Use `wait(shot.cue)` to continue at the clip's end. Start a new scene for the next shot.

@@ -14,10 +14,13 @@ pub(crate) struct Raster {
     fontdb: OnceLock<Arc<usvg::fontdb::Database>>,
 }
 
-fn system_fonts() -> usvg::fontdb::Database {
-    let mut db = usvg::fontdb::Database::new();
-    db.load_system_fonts();
-    db
+fn shared_system_fonts() -> Arc<usvg::fontdb::Database> {
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    }))
 }
 
 impl Raster {
@@ -29,7 +32,7 @@ impl Raster {
             });
         }
         // Explicit font files must exist even if no text uses them.
-        let mut db = system_fonts();
+        let mut db = (*shared_system_fonts()).clone();
         for font in fonts {
             let path = base.join(font);
             db.load_font_file(&path).map_err(|e| StageError::Texture {
@@ -78,7 +81,7 @@ impl Raster {
         // Only generated paths and shapes omit resources. Text and external SVGs need fonts.
         if let Some(dir) = resources {
             options.resources_dir = Some(dir.to_path_buf());
-            options.fontdb = Arc::clone(self.fontdb.get_or_init(|| Arc::new(system_fonts())));
+            options.fontdb = Arc::clone(self.fontdb.get_or_init(shared_system_fonts));
         }
         Ok(usvg::Tree::from_str(svg, &options)?)
     }

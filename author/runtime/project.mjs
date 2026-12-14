@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { createConnection } from 'node:net'
 import { ingest } from './ingest.mjs'
 import { models } from './model.mjs'
+import { canDirectPipe, producers, renderDirectPipe } from './producer.mjs'
 import { compare, variations } from './compare.mjs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -28,10 +30,56 @@ import {
 import * as media from './media.mjs'
 
 const binary = process.env.STUDIO_BIN
-const emit = (value) => process.stdout.write(JSON.stringify({ version: 1, ...value }) + '\n')
+let emitSink = (line) => process.stdout.write(line)
+export function setEmitSink(fn) {
+  emitSink = fn
+}
+const emit = (value) => emitSink(JSON.stringify({ version: 1, ...value }) + '\n')
 const exec = promisify(execFile)
+
+function daemonNative(args) {
+  const sock = process.env.STUDIO_DAEMON_SOCK
+  if (!sock) return null
+  return new Promise((resolve, reject) => {
+    const conn = createConnection(sock)
+    let buf = ''
+    conn.on('error', reject)
+    conn.on('connect', () => {
+      conn.write(
+        JSON.stringify({
+          cwd: process.cwd(),
+          args: args.map(String),
+          studio_cache: process.env.STUDIO_CACHE ?? null,
+          from_worker: true,
+        }) + '\n',
+      )
+    })
+    conn.on('data', (chunk) => {
+      buf += chunk.toString('utf8')
+      const nl = buf.indexOf('\n')
+      if (nl !== -1) {
+        conn.end()
+        try {
+          resolve(JSON.parse(buf.slice(0, nl)))
+        } catch (err) {
+          reject(err)
+        }
+      }
+    })
+  })
+}
+
 async function run(bin, args) {
   try {
+    if (bin === binary && process.env.STUDIO_DAEMON_SOCK) {
+      const resp = await daemonNative(args)
+      if (resp.code === 0) return resp.stdout
+      throw Object.assign(new Error(resp.stderr || `studio exited ${resp.code}`), {
+        stdout: resp.stdout,
+        stderr: resp.stderr,
+        code: resp.code,
+      })
+    }
     const { stdout } = await exec(bin, args.map(String), {
       encoding: 'utf8',
       maxBuffer: 24 * 1024 * 1024,
@@ -67,8 +115,10 @@ function locate(scenes, req) {
   return { scene, index: frame - scene.start }
 }
 
-async function materialize(scene, { ctx, frame, metadata = false }) {
+async function materialize(scene, { ctx, frame, metadata = false, outRegions = null }) {
   const source = structuredClone(scene.stage)
+  const regions = await producers(source, { ctx, scene, frame, metadata, range: scene.range })
+  if (outRegions && regions) Object.assign(outRegions, regions)
   await models(source, { cache: ctx.cache, frame, metadata, range: scene.range })
   const stage = await media.prepare(source, ctx)
   stage.audio = await media.nativeAudio(stage.audio, ctx)
@@ -178,7 +228,8 @@ async function quality(
 }
 async function explain(ctx, req) {
   const { scene, index } = locate(select(ctx, req.scene), req)
-  const file = await materialize(scene, { ctx, metadata: true })
+  const outRegions = {}
+  const file = await materialize(scene, { ctx, frame: index, metadata: true, outRegions })
   const info = await native(['explain', file, '--frame', index, ...motion(req)])
   const absolute_frame = scene.start + index
   const global_audio = []
@@ -188,8 +239,13 @@ async function explain(ctx, req) {
     global_audio.push(...result.audio)
     info.diagnostics.push(...result.diagnostics.map((d) => ({ ...d, scope: 'film' })))
   }
+  const producer_regions = {}
+  for (const [surfaceName, byFrame] of Object.entries(outRegions)) {
+    if (byFrame[String(index)]) producer_regions[surfaceName] = byFrame[String(index)]
+  }
   return {
     ...info,
+    ...(Object.keys(producer_regions).length ? { producer_regions } : {}),
     scene: scene.name,
     absolute_frame,
     absolute_seconds: absolute_frame / ctx.film.fps,
@@ -321,9 +377,11 @@ function scaleFor(stage) {
   return 1
 }
 
+let cachedRenderer = null
 function renderer() {
+  if (process.env.STUDIO_WARM_WORKER === '1' && cachedRenderer) return cachedRenderer
   // A still with only static assets also works on hosts without FFmpeg.
-  return Promise.all([
+  const promise = Promise.all([
     digest(binary),
     run('ffmpeg', ['-version'])
       .then((version) => version.split('\n')[0])
@@ -332,6 +390,8 @@ function renderer() {
         return null
       }),
   ])
+  if (process.env.STUDIO_WARM_WORKER === '1') cachedRenderer = promise
+  return promise
 }
 
 async function still(scene, { ctx, frame, scale = 1 }) {
@@ -339,6 +399,10 @@ async function still(scene, { ctx, frame, scale = 1 }) {
   const key = hash(JSON.stringify([ctx.tool, frame, scale, source]))
   const path = join(ctx.cache, key + '.png')
   return cachedFile(path, async (partial) => {
+    if (scale === 1 && canDirectPipe(scene.stage)) {
+      await renderDirectPipe(scene, { ctx, frame, target: partial })
+      return
+    }
     const file = await materialize(scene, { ctx, frame })
     await native(['stage', file, '--frame', frame, '--scale', scale, '--out', partial])
   })
@@ -379,6 +443,20 @@ async function cached(scene, { ctx, req, options }) {
         partial,
       ])
       reused = true
+    } else if (req.action !== 'draft' && canDirectPipe(picture)) {
+      await renderDirectPipe(
+        { ...scene, stage: picture },
+        {
+          ctx,
+          range,
+          target: partial,
+          encode: {
+            encoder: req.encoder ?? 'x264',
+            preset: req.speed ?? 'medium',
+            crf: req.crf ?? { master: 14, share: 21, social: 19 }[req.preset] ?? 16,
+          },
+        },
+      )
     } else {
       const file = await materialize({ ...scene, stage: picture }, { ctx })
       const bounds = range ? ['--from', range.from, '--to', range.to] : []
@@ -537,9 +615,14 @@ async function dispatch(req, temp) {
     case 'draft':
     case 'export':
       return render(ctx, req)
-    case 'pack':
+    case 'pack': {
       await inspect(ctx)
-      return freeze(ctx, req.out)
+      const packedFilm = structuredClone(ctx.film)
+      for (const [i, entry] of packedFilm.scenes.entries()) {
+        await producers(entry.stage, { ctx, scene: ctx.scenes[i], metadata: false })
+      }
+      return freeze({ ...ctx, film: packedFilm }, req.out)
+    }
     default:
       fail('Unknown action ' + req.action)
   }
@@ -590,4 +673,4 @@ async function main() {
     process.exitCode = 1
   }
 }
-await main()
+if (process.env.STUDIO_WARM_WORKER !== '1') await main()

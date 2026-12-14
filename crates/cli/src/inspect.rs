@@ -14,15 +14,26 @@ use understudy_build_stage::{
 use crate::CliError;
 
 #[derive(Default)]
-struct Sources {
+struct Sources<'a> {
+    cwd: Option<&'a Path>,
     paths: Vec<PathBuf>,
     media: Vec<Value>,
     warnings: Vec<String>,
 }
 
-impl Sources {
+impl Sources<'_> {
+    fn resolve(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd
+                .map_or_else(|| path.to_path_buf(), |c| c.join(path))
+        }
+    }
+
     fn file(&mut self, path: PathBuf) {
-        if !path.exists() {
+        let actual = self.resolve(&path);
+        if !actual.exists() {
             self.warnings
                 .push(format!("missing file {}", path.display()));
         }
@@ -30,12 +41,13 @@ impl Sources {
     }
 
     fn media(&mut self, path: PathBuf, timing: Timing) {
-        let kind = classify_media_path(&path);
+        let actual = self.resolve(&path);
+        let kind = classify_media_path(&actual);
         if kind == MediaKind::Static {
             self.file(path);
             return;
         }
-        match DynamicMedia::open(&path, timing.options, timing.fps as f32) {
+        match DynamicMedia::open(&actual, timing.options, timing.fps as f32) {
             Ok(media) => {
                 let (width, height) = media.dimensions();
                 self.media.push(json!({
@@ -58,9 +70,10 @@ struct Timing {
     fps: u32,
 }
 
-fn shots(tl: &Timeline, base: &Path) -> Value {
+fn shots(tl: &Timeline, base: &Path, cwd: Option<&Path>) -> Value {
     let spec = tl.spec();
     let mut sources = Sources {
+        cwd,
         warnings: tl.warnings(),
         ..Sources::default()
     };
@@ -155,6 +168,9 @@ fn inputs(stage: &Stage, base: &Path) -> Vec<(PathBuf, Option<Timing>)> {
         }
     }
     paths.extend(stage.fonts.iter().map(|font| (base.join(font), None)));
+    if let Some(shader) = &stage.shader {
+        paths.push((base.join(&shader.src), None));
+    }
     paths
 }
 
@@ -165,9 +181,12 @@ pub(super) fn dependencies(stage: &Stage, base: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn stage_report(stage: &Stage, base: &Path) -> Value {
+fn stage_report(stage: &Stage, base: &Path, cwd: Option<&Path>) -> Value {
     let fps = stage.fps;
-    let mut sources = Sources::default();
+    let mut sources = Sources {
+        cwd,
+        ..Sources::default()
+    };
     for (path, timing) in inputs(stage, base) {
         if let Some(timing) = timing {
             sources.media(path, timing);
@@ -214,18 +233,25 @@ fn stage_report(stage: &Stage, base: &Path) -> Value {
     })
 }
 
-pub(super) fn inspect(path: &Path, json: bool) -> Result<(), CliError> {
+pub(super) fn inspect_non_film(
+    path: &Path,
+    cwd: Option<&Path>,
+    json: bool,
+) -> Result<String, CliError> {
+    use std::fmt::Write as _;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
-    let data: Value = serde_json::from_slice(&fs::read(path)?)?;
-    if data.get("scenes").is_some() {
-        return crate::project::run(&json!({"action":"inspect","path":path,"json":json}));
-    }
+    let actual_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.map_or_else(|| path.to_path_buf(), |c| c.join(path))
+    };
+    let data: Value = serde_json::from_slice(&fs::read(&actual_path)?)?;
     let report = match (data.get("shots"), data.get("surfaces")) {
-        (Some(_), None) => shots(&Timeline::build(serde_json::from_value(data)?)?, base),
+        (Some(_), None) => shots(&Timeline::build(serde_json::from_value(data)?)?, base, cwd),
         (None, Some(_)) => {
             let stage: Stage = serde_json::from_value(data)?;
             stage.validate()?;
-            stage_report(&stage, base)
+            stage_report(&stage, base, cwd)
         }
         _ => {
             return Err(CliError::Usage(
@@ -233,17 +259,20 @@ pub(super) fn inspect(path: &Path, json: bool) -> Result<(), CliError> {
             ));
         }
     };
+    let mut out = String::new();
     if json {
-        println!("{report}");
+        writeln!(out, "{report}").map_err(|e| CliError::Usage(e.to_string()))?;
     } else {
-        println!(
+        writeln!(
+            out,
             "{}x{} @ {} fps, {} frames ({}s)",
             report["width"],
             report["height"],
             report["fps"],
             report["frames"],
             report["duration_sec"]
-        );
+        )
+        .map_err(|e| CliError::Usage(e.to_string()))?;
         for key in [
             "device",
             "shots",
@@ -257,9 +286,18 @@ pub(super) fn inspect(path: &Path, json: bool) -> Result<(), CliError> {
             "warnings",
         ] {
             if let Some(value) = report.get(key) {
-                println!("{key}: {value}");
+                writeln!(out, "{key}: {value}").map_err(|e| CliError::Usage(e.to_string()))?;
             }
         }
     }
+    Ok(out)
+}
+
+pub(super) fn inspect(path: &Path, json: bool) -> Result<(), CliError> {
+    let data: Value = serde_json::from_slice(&fs::read(path)?)?;
+    if data.get("scenes").is_some() {
+        return crate::project::run(&json!({"action":"inspect","path":path,"json":json}));
+    }
+    print!("{}", inspect_non_film(path, None, json)?);
     Ok(())
 }

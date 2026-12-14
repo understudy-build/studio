@@ -189,8 +189,24 @@ const RUNTIME: &[(&str, &str)] = &[
         "model.mjs",
         include_str!("../../../author/runtime/model.mjs"),
     ),
+    (
+        "producer.mjs",
+        include_str!("../../../author/runtime/producer.mjs"),
+    ),
+    (
+        "worker.mjs",
+        include_str!("../../../author/runtime/worker.mjs"),
+    ),
     ("media.mjs", include_str!("../../../author/media.mjs")),
 ];
+
+pub(super) fn extract_runtime(dir: &Path) -> Result<(), CliError> {
+    fs::create_dir_all(dir)?;
+    for (name, data) in RUNTIME {
+        fs::write(dir.join(name), data)?;
+    }
+    Ok(())
+}
 
 pub(super) fn run(request: &serde_json::Value) -> Result<(), CliError> {
     let id = SystemTime::now()
@@ -211,9 +227,7 @@ pub(super) fn run(request: &serde_json::Value) -> Result<(), CliError> {
 }
 
 fn launch(dir: &Path, request: &serde_json::Value) -> Result<(), CliError> {
-    for (name, data) in RUNTIME {
-        fs::write(dir.join(name), data)?;
-    }
+    extract_runtime(dir)?;
     fs::write(dir.join("request.json"), serde_json::to_vec(request)?)?;
     let status = Command::new("node")
         .arg(dir.join("project.mjs"))

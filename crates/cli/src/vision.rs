@@ -130,6 +130,12 @@ fn check_scene(film_options: bool) -> Result<(), CliError> {
 }
 
 pub(super) fn explain(args: ExplainArgs) -> Result<(), CliError> {
+    let out = explain_to_string(args)?;
+    println!("{out}");
+    Ok(())
+}
+
+pub(super) fn explain_to_string(args: ExplainArgs) -> Result<String, CliError> {
     check_scene(args.scene.is_some() || args.edits.requested())?;
     let frame = args.frame.ok_or_else(|| {
         CliError::Usage("--mark requires an authored film. Use --frame for stages".into())
@@ -144,14 +150,65 @@ pub(super) fn explain(args: ExplainArgs) -> Result<(), CliError> {
     }
     let report = explain::describe(&scene, frame);
     if args.json {
-        println!("{report}");
+        Ok(report.to_string())
     } else {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        Ok(serde_json::to_string_pretty(&report)?)
+    }
+}
+
+pub(super) const REVIEW_FINISH: understudy_build_lens::Finish = sheet::REVIEW_FINISH;
+
+pub(super) fn review(args: ReviewArgs) -> Result<(), CliError> {
+    let (out, failed) =
+        review_to_string(args, None, |stage_path, stage, assets, scale, render| {
+            if (scale - 1.0).abs() < f32::EPSILON {
+                let mut engine = understudy_build_lens::StageEngine::new(
+                    understudy_build_lens::GpuContext::new()?,
+                    stage,
+                    assets,
+                    sheet::REVIEW_FINISH,
+                )?;
+                render(stage, assets, &mut engine)
+            } else {
+                let base = stage_path.parent().unwrap_or_else(|| Path::new("."));
+                let mut scaled = stage.clone();
+                scaled.scale(scale);
+                let scaled_assets = scaled.prepare(base, (2.0 * scale).max(1.0))?;
+                let mut engine = understudy_build_lens::StageEngine::new(
+                    understudy_build_lens::GpuContext::new()?,
+                    &scaled,
+                    &scaled_assets,
+                    sheet::REVIEW_FINISH,
+                )?;
+                render(&scaled, &scaled_assets, &mut engine)
+            }
+        })?;
+    print!("{out}");
+    if let Some(msg) = failed {
+        return Err(CliError::Usage(msg));
     }
     Ok(())
 }
 
-pub(super) fn review(args: ReviewArgs) -> Result<(), CliError> {
+pub(super) fn review_to_string<F>(
+    args: ReviewArgs,
+    display_out: Option<&Path>,
+    mut run_with_engine: F,
+) -> Result<(String, Option<String>), CliError>
+where
+    F: FnMut(
+        &Path,
+        &Stage,
+        &Assets,
+        f32,
+        &mut dyn FnMut(
+            &Stage,
+            &Assets,
+            &mut understudy_build_lens::StageEngine,
+        ) -> Result<(), CliError>,
+    ) -> Result<(), CliError>,
+{
+    use std::fmt::Write as _;
     check_scene(args.scene.is_some() || args.edits.requested())?;
     let scene = Scene::new(args.path, args.motion)?;
     let diagnostics = analysis::diagnose(&scene, None);
@@ -172,40 +229,51 @@ pub(super) fn review(args: ReviewArgs) -> Result<(), CliError> {
         let path = args
             .out
             .unwrap_or_else(|| scene.path.with_file_name("review").join("sheet.png"));
-        sheet::save(
-            &scene,
-            &sheet::Output {
-                path: &path,
-                samples: &samples,
-                label: args.label.as_deref(),
+        let out_spec = sheet::Output {
+            path: &path,
+            samples: &samples,
+            label: args.label.as_deref(),
+        };
+        let render_scale = sheet::review_render_scale(&scene.stage);
+        run_with_engine(
+            &scene.path,
+            &scene.stage,
+            &scene.assets,
+            render_scale,
+            &mut |render_stage, render_assets, engine| {
+                sheet::save_with_engine(&scene, &out_spec, render_stage, render_assets, engine)
             },
         )?;
-        Some(path)
+        Some(display_out.map_or(path, Path::to_path_buf))
     };
     let passed = diagnostics.is_empty();
+    let mut buf = String::new();
     if args.json {
         let frames: Vec<_> = samples.iter().map(|s| s.frame).collect();
         let report = json!({"version":1,"passed":passed,"output":output,"frames":frames,"samples":samples,
              "fps": scene.stage.fps,"total_frames":scene.stage.total_frames(),"diagnostics":diagnostics});
-        println!("{report}");
+        writeln!(buf, "{report}").map_err(|e| CliError::Usage(e.to_string()))?;
     } else {
         for issue in &diagnostics {
-            println!("frame {}  {}  {}", issue.frame, issue.code, issue.message);
+            writeln!(
+                buf,
+                "frame {}  {}  {}",
+                issue.frame, issue.code, issue.message
+            )
+            .map_err(|e| CliError::Usage(e.to_string()))?;
         }
-        println!(
+        writeln!(
+            buf,
             "{} review frames, {} issues",
             samples.len(),
             diagnostics.len()
-        );
+        )
+        .map_err(|e| CliError::Usage(e.to_string()))?;
         if let Some(path) = output {
-            println!("{}", path.display());
+            writeln!(buf, "{}", path.display()).map_err(|e| CliError::Usage(e.to_string()))?;
         }
     }
-    if args.strict && !passed {
-        return Err(CliError::Usage(format!(
-            "review found {} issues",
-            diagnostics.len()
-        )));
-    }
-    Ok(())
+    let failure =
+        (args.strict && !passed).then(|| format!("review found {} issues", diagnostics.len()));
+    Ok((buf, failure))
 }

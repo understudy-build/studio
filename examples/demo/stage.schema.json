@@ -23,6 +23,24 @@
         "max_blur_px":{"type":"number"}
       }
     },
+    "shader": {
+      "type":"object","required":["src"],"additionalProperties":false,
+      "properties":{
+        "src":{"type":"string","minLength":1},
+        "entry":{"type":"string","minLength":1,"default":"fs_main"},
+        "params":{"type":"array","maxItems":64,"items":{"$ref":"#/definitions/track"}},
+        "compute":{
+          "type":"object","required":["workgroups"],"additionalProperties":false,
+          "properties":{
+            "entry":{"type":"string","minLength":1,"default":"cs_main"},
+            "workgroups":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":1,"maximum":65535}},
+            "state_floats":{"type":"integer","minimum":1,"maximum":67108864,"default":1024},
+            "substeps":{"type":"integer","minimum":1,"maximum":64,"default":1},
+            "warmup_frames":{"type":"integer","minimum":0,"maximum":4096,"default":0}
+          }
+        }
+      }
+    },
     "surfaces": {"type":"array","items":{
       "type":"object","required":["name","size","position"],
       "oneOf":[{"required":["color"]},{"required":["textures"]}],

@@ -72,10 +72,11 @@ export function inside(root, path) {
     fail('Input escapes project root', { code: 'outside_root' })
 }
 function inline(uri, cache) {
-  const parts = /^data:(image\/svg\+xml|model\/obj)(;base64)?,(.*)$/s.exec(uri)
-  check(parts && uri.length <= 8 * 1024 * 1024, 'Inline assets must be SVGs or OBJs up to 8 MiB')
+  const parts = /^data:(image\/svg\+xml|model\/obj|text\/wgsl)(;base64)?,(.*)$/s.exec(uri)
+  check(parts && uri.length <= 8 * 1024 * 1024, 'Inline assets must be SVGs, OBJs, or WGSL up to 8 MiB')
   const bytes = parts[2] ? Buffer.from(parts[3], 'base64') : Buffer.from(decodeURIComponent(parts[3]))
-  const path = join(cache, hash(bytes) + (parts[1] === 'model/obj' ? '.obj' : '.svg'))
+  const ext = parts[1] === 'model/obj' ? '.obj' : parts[1] === 'text/wgsl' ? '.wgsl' : '.svg'
+  const path = join(cache, hash(bytes) + ext)
   if (!existsSync(path) || !readFileSync(path).equals(bytes)) atomic(path, bytes)
   return path
 }
@@ -102,7 +103,12 @@ export function refs(film, convert) {
       if (layer.detail) visit(layer.detail)
       if (layer.edit?.mask) visit(layer.edit, 'mask')
       if (layer.edit?.blend) visit(layer.edit.blend)
+      if (layer.producer?.files) {
+        check(Array.isArray(layer.producer.files), 'producer.files must be an array')
+        for (const i of layer.producer.files.keys()) visit(layer.producer.files, i)
+      }
     }
+    if (stage.shader) visit(stage.shader)
     for (const i of (stage.fonts ?? []).keys()) visit(stage.fonts, i)
     for (const clip of stage.audio ?? []) audio(clip)
   }
@@ -240,6 +246,8 @@ function format(film) {
   }
   return film
 }
+let importSeq = 0
+
 export async function load(path, options) {
   const file = resolve(path),
     base = dirname(file)
@@ -253,7 +261,8 @@ export async function load(path, options) {
         code: 'untrusted_script',
       })
     const url = pathToFileURL(file)
-    if (options.root) url.searchParams.set('version', await digest(file))
+    if (process.env.STUDIO_WARM_WORKER === '1') url.searchParams.set('version', String(++importSeq))
+    else if (options.root) url.searchParams.set('version', await digest(file))
     const source = await import(url.href)
     if (options.variant && typeof source.default !== 'function')
       fail('--variant needs a default-exported function receiving {variant}')
@@ -326,7 +335,18 @@ export async function load(path, options) {
     )
     return { name, stage, marks, start, end: offset }
   })
-  return { film, varied, base, file, cache, scenes, sources, frames: offset }
+  return {
+    film,
+    varied,
+    base,
+    file,
+    cache,
+    scenes,
+    sources,
+    frames: offset,
+    root: options.root ?? null,
+    allow_scripts: Boolean(options.allow_scripts),
+  }
 }
 
 export function select(project, name) {

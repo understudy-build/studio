@@ -4,6 +4,7 @@
 pub mod hdri;
 mod pipe;
 mod post;
+mod shader_pass;
 mod shaders;
 mod stage;
 
@@ -19,7 +20,7 @@ pub use hdri::{HdriError, HdriImage};
 
 use post::{ExternalOverlay, FrameInfo, PostChain};
 
-pub use pipe::{PipeConfig, PipeEngine, PipeFrameUpdater};
+pub use pipe::{PipeConfig, PipeEngine, PipeFormat, PipeFrameUpdater};
 pub use post::{Finish, Tone};
 pub use stage::{StageEngine, StageImageUpdater};
 
@@ -33,6 +34,8 @@ pub enum LensError {
     Readback(String),
     #[error("texture update failed: {0}")]
     TextureUpdate(String),
+    #[error("custom shader error: {0}")]
+    Shader(String),
     #[error("HDRI error: {0}")]
     Hdri(#[from] HdriError),
 }

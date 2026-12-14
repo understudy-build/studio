@@ -61,6 +61,14 @@ pub enum StageError {
     UnorderedTextures { surface: String },
     #[error("surface '{surface}': {problem}")]
     InvalidSurface { surface: String, problem: String },
+    #[error("shader: {problem}")]
+    InvalidShader { problem: String },
+    #[error("shader '{path}': {source}")]
+    Shader {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("audio {index}: {problem}")]
     InvalidAudio { index: usize, problem: &'static str },
     #[error("overlay {index}: {problem}")]
@@ -103,6 +111,51 @@ impl<'de> Deserialize<'de> for Color {
     }
 }
 
+fn validate_shader<'a>(
+    shader: &'a ShaderPass,
+    tracks: &mut Vec<(String, &'a Track)>,
+) -> Result<(), StageError> {
+    let invalid = |problem: &str| StageError::InvalidShader {
+        problem: problem.to_owned(),
+    };
+    if shader.src.as_os_str().is_empty() {
+        return Err(invalid("src must be non-empty"));
+    }
+    if shader.entry.trim().is_empty() {
+        return Err(invalid("entry must be non-empty"));
+    }
+    if shader.params.len() > MAX_SHADER_PARAMS {
+        return Err(invalid("at most 64 shader params are supported"));
+    }
+    for (index, track) in shader.params.iter().enumerate() {
+        tracks.push((format!("shader.params[{index}]"), track));
+    }
+    if let Some(compute) = &shader.compute {
+        if compute.entry.trim().is_empty() {
+            return Err(invalid("compute.entry must be non-empty"));
+        }
+        if compute
+            .workgroups
+            .iter()
+            .any(|&g| !(1..=65_535).contains(&g))
+        {
+            return Err(invalid("compute.workgroups axes must be in 1..=65535"));
+        }
+        if !(1..=67_108_864).contains(&compute.state_floats) {
+            return Err(invalid(
+                "compute.state_floats must be in 1..=67108864 (256 MiB)",
+            ));
+        }
+        if !(1..=64).contains(&compute.substeps) {
+            return Err(invalid("compute.substeps must be in 1..=64"));
+        }
+        if compute.warmup_frames > 4096 {
+            return Err(invalid("compute.warmup_frames must be at most 4096"));
+        }
+    }
+    Ok(())
+}
+
 fn parse_hex(s: &str) -> Option<Color> {
     let hex = s.strip_prefix('#')?.as_bytes();
     if hex.len() != 6 {
@@ -141,6 +194,9 @@ pub struct Stage {
     /// A pool of light around the camera target; surfaces with `pool` darken outside it.
     #[serde(default)]
     pub pool: Option<Pool>,
+    /// Optional custom WGSL fragment (and compute) pass drawn behind surfaces into linear HDR + CoC.
+    #[serde(default)]
+    pub shader: Option<ShaderPass>,
     pub surfaces: Vec<Surface>,
     /// TTF or OTF files for SVG textures and overlay text, besides the system fonts.
     #[serde(default)]
@@ -325,14 +381,77 @@ pub struct Detail {
     pub max_distance: f32,
 }
 
+/// Maximum scalar parameters passed into a custom WGSL [`ShaderPass`] (`16 * vec4<f32>`).
+pub const MAX_SHADER_PARAMS: usize = 64;
+
+/// Custom WGSL fragment (and optional compute) pass rendered behind stage surfaces into the
+/// linear HDR + signed CoC scene target.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ShaderPass {
+    /// Path to a `.wgsl` shader file, resolved relative to the stage JSON.
+    pub src: PathBuf,
+    /// Fragment entry point name (defaults to `"fs_main"`).
+    #[serde(default = "default_shader_entry")]
+    pub entry: String,
+    /// Optional compute simulation pass executed before the fragment pass each frame.
+    #[serde(default)]
+    pub compute: Option<ComputePass>,
+    /// Up to [`MAX_SHADER_PARAMS`] scalar tracks packed into `studio.params: array<vec4<f32>, 16>`.
+    #[serde(default)]
+    pub params: Vec<Track>,
+}
+
+/// Optional stateful compute pass dispatched before the stage shader fragment pass.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ComputePass {
+    /// Compute entry point name (defaults to `"cs_main"`).
+    #[serde(default = "default_compute_entry")]
+    pub entry: String,
+    /// Workgroup dispatch counts `[x, y, z]`. Each axis must be in `1..=65535`.
+    pub workgroups: [u32; 3],
+    /// Number of `f32` elements allocated in the zero-initialized persistent storage buffer at
+    /// `@group(0) @binding(1)` (defaults to `1024`).
+    #[serde(default = "default_state_floats")]
+    pub state_floats: u32,
+    /// Compute dispatches per frame (defaults to `1`, maximum `64`).
+    #[serde(default = "default_substeps")]
+    pub substeps: u32,
+    /// Pre-roll frames simulated before frame 0 (defaults to `0`, maximum `4096`).
+    #[serde(default)]
+    pub warmup_frames: u32,
+}
+
+fn default_shader_entry() -> String {
+    "fs_main".to_owned()
+}
+fn default_compute_entry() -> String {
+    "cs_main".to_owned()
+}
+const fn default_state_floats() -> u32 {
+    1024
+}
+const fn default_substeps() -> u32 {
+    1
+}
+
+/// Loaded WGSL source and execution settings for [`Stage::shader`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedShader {
+    pub source: String,
+    pub entry: String,
+    pub compute: Option<ComputePass>,
+}
+
 /// Everything the renderer draws for one frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     pub index: u32,
     pub time: f32,
+    pub dt: f32,
     pub view: View,
     pub quads: Vec<Quad>,
     pub sprites: Vec<Sprite>,
+    pub shader_params: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -453,6 +572,8 @@ impl DynamicStageMedia {
 pub struct Assets {
     pub images: Vec<RgbaImage>,
     pub bindings: Vec<Binding>,
+    /// Loaded WGSL shader source and compute configuration, when [`Stage::shader`] is set.
+    pub shader: Option<PreparedShader>,
     /// `slots[surface][variant]` indexes `bindings`.
     slots: Vec<Vec<usize>>,
     overlay: Vec<Prepared>,
@@ -618,6 +739,9 @@ impl Stage {
         if let Some(pool) = &self.pool {
             tracks.push(("pool.radius".into(), &pool.radius));
         }
+        if let Some(shader) = &self.shader {
+            validate_shader(shader, &mut tracks)?;
+        }
         for s in &self.surfaces {
             let invalid = |problem: &str| StageError::InvalidSurface {
                 surface: s.name.clone(),
@@ -729,6 +853,11 @@ impl Stage {
             && self.px_scale.to_bits() == previous.px_scale.to_bits()
             && self.fonts == previous.fonts
             && self.overlay == previous.overlay
+            && self.shader.as_ref().map(|s| (&s.src, &s.entry, &s.compute))
+                == previous
+                    .shader
+                    .as_ref()
+                    .map(|s| (&s.src, &s.entry, &s.compute))
             && self
                 .surfaces
                 .iter()
@@ -886,9 +1015,24 @@ impl Stage {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let shader = self
+            .shader
+            .as_ref()
+            .map(|pass| {
+                let path = base.join(&pass.src);
+                let source = std::fs::read_to_string(&path)
+                    .map_err(|source| StageError::Shader { path, source })?;
+                Ok::<_, StageError>(PreparedShader {
+                    source,
+                    entry: pass.entry.clone(),
+                    compute: pass.compute.clone(),
+                })
+            })
+            .transpose()?;
         Ok(Assets {
             images,
             bindings,
+            shader,
             slots,
             overlay,
             dynamic,
@@ -938,12 +1082,24 @@ impl Stage {
         for item in &assets.overlay {
             item.sprites(index, self.fps, self.px_scale, &mut sprites);
         }
+        let shader_params = overrides
+            .and_then(|o| o.shader_params.clone())
+            .unwrap_or_else(|| {
+                self.shader.as_ref().map_or_default(|s| {
+                    s.params
+                        .iter()
+                        .map(|track| track.at_frame(index, self.fps))
+                        .collect()
+                })
+            });
         Frame {
             index,
             time: t,
+            dt: 1.0 / self.fps as f32,
             view,
             quads,
             sprites,
+            shader_params,
         }
     }
 
@@ -1239,6 +1395,7 @@ mod tests {
         Assets {
             images: Vec::new(),
             bindings: Vec::new(),
+            shader: None,
             slots: vec![vec![], vec![0, 1]],
             overlay: Vec::new(),
             dynamic: Vec::new(),
@@ -1381,6 +1538,7 @@ mod tests {
         let a = Assets {
             images: Vec::new(),
             bindings: Vec::new(),
+            shader: None,
             slots: vec![vec![]],
             overlay: Vec::new(),
             dynamic: Vec::new(),
@@ -1402,5 +1560,52 @@ mod tests {
         assert!((f_ov.view.focus - 12.0).abs() < 1e-5);
         assert_eq!(f_ov.quads[0].center, [3.0, 4.0, 5.0]);
         assert!((f_ov.quads[0].opacity - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn validates_shader_pass_and_evaluates_params_and_overrides() {
+        let s = stage(
+            r#"{
+                "duration_sec": 1, "fps": 10,
+                "camera": { "target": [0, 0, 0], "distance": 5, "elevation_deg": 0 },
+                "shader": {
+                    "src": "cloud.wgsl",
+                    "params": [0.25, [0.0, 0.5, 1.0]],
+                    "compute": { "workgroups": [4, 4, 1], "state_floats": 256, "substeps": 2, "warmup_frames": 4 }
+                },
+                "surfaces": []
+            }"#,
+        );
+        let a = Assets {
+            images: Vec::new(),
+            bindings: Vec::new(),
+            shader: None,
+            slots: Vec::new(),
+            overlay: Vec::new(),
+            dynamic: Vec::new(),
+        };
+        let f1 = s.frame(1, &a);
+        assert!((f1.dt - 0.1).abs() < 1e-6);
+        assert_eq!(f1.shader_params, vec![0.25, 0.5]);
+
+        let ov: FrameOverride = serde_json::from_str(r#"{"shader_params": [0.9, 0.1]}"#).unwrap();
+        assert_eq!(
+            s.frame_with_override(1, &a, Some(&ov)).shader_params,
+            vec![0.9, 0.1]
+        );
+
+        let zero_wg: Stage = serde_json::from_str(
+            r#"{
+                "duration_sec": 1, "fps": 10,
+                "camera": { "target": [0, 0, 0], "distance": 5, "elevation_deg": 0 },
+                "shader": { "src": "cloud.wgsl", "compute": { "workgroups": [0, 1, 1] } },
+                "surfaces": []
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            zero_wg.validate(),
+            Err(StageError::InvalidShader { .. })
+        ));
     }
 }

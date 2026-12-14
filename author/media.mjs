@@ -32,7 +32,20 @@ function source(src, base) {
   return resolve(base, src)
 }
 
+const PROBE_CACHE = new Map()
+
 async function probe(path) {
+  let cacheKey = null
+  if (process.env.STUDIO_WARM_WORKER === '1') {
+    try {
+      const st = await stat(path)
+      cacheKey = `${path}:${st.mtimeMs}:${st.size}`
+      const hit = PROBE_CACHE.get(cacheKey)
+      if (hit) return hit
+    } catch {
+      // Let ffprobe surface the missing/unreadable error.
+    }
+  }
   const { stdout } = await run('ffprobe', [
     '-v',
     'error',
@@ -47,7 +60,12 @@ async function probe(path) {
   const info = JSON.parse(stdout)
   const audio = info.streams.find((s) => s.codec_type === 'audio')
   const video = info.streams.find((s) => s.codec_type === 'video')
-  return { audio, video, duration: Number(info.format?.duration) }
+  const result = { audio, video, duration: Number(info.format?.duration) }
+  if (cacheKey) {
+    if (PROBE_CACHE.size > 256) PROBE_CACHE.clear()
+    PROBE_CACHE.set(cacheKey, result)
+  }
+  return result
 }
 
 async function ffmpeg(args, options = {}) {
@@ -623,7 +641,8 @@ export async function finish(film, options) {
       }
       await ffmpeg([...args, '-movflags', '+faststart', file])
     }
-    const check = await probe(file)
+    // For a single silent copy, partList already probed paths[0] with identical bytes.
+    const check = !score && paths.length === 1 ? await probe(paths[0]) : await probe(file)
     if (
       Number(check.video?.nb_frames) !== frames ||
       Math.abs(check.duration - duration_sec) > 0.01 ||

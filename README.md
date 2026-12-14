@@ -34,6 +34,7 @@ The timing edit moves the press, approach, sound and receipt together. It applie
 Read [the agent workflow](docs/films.md) for revisions, exports, MCP and portable projects. Run `studio skill` for the short guide and `studio capabilities --json` for the installed command list.
 
 - [Direct scenes and compose shots](docs/director.md) with subjects, camera moves, marks, responsive layouts and captions.
+- [Run custom WGSL shaders and external engines](docs/engines.md) with stateful compute, external frame producers, and linear HDR + DoF streaming.
 - [Import captures or footage](docs/ingest.md) with optional browser regions in CSS pixels.
 - [Measure render and review times](docs/performance.md) on your own film, including cold and repeated exports.
 - [Review a cut and investigate a frame](docs/vision.md) using projected geometry and event diagnostics.
@@ -272,7 +273,7 @@ node choreography.mjs | studio stage stage.json --motion - --overlay hud/ --enco
 
 ## Pipe external RGBA streams to GPU encoding
 
-`studio pipe` exposes the shared GPU post-finish, optional post-finish sRGB overlay compositor, BT.709 `NV12`/`YUV420p` compute packer, `ffmpeg` VideoToolbox/x264 encoder, and `studio qc` gate directly to external headless Chrome, Playwright, or WebGL frame producers:
+`studio pipe` exposes the shared GPU post-finish, optional post-finish sRGB overlay compositor, BT.709 `NV12`/`YUV420p` compute packer, `ffmpeg` VideoToolbox/x264 encoder, and `studio qc` gate directly to external headless Chrome, Playwright, or WebGL frame producers. Pass `--pixel-format rgba16f` for linear binary16 HDR streams (`width * height * 8` bytes per frame), `--dof` to drive half-resolution optical bokeh from signed CoC pixels in `.a`, `--input-raw <path>` to read a packed raw frame file, `--expected-frames <N>` to verify stream length, or a `.png` output path to render a single graded still without FFmpeg. See [custom engines](docs/engines.md) for the full WGSL and producer protocols.
 
 ```bash
 # Stream packed width*height*4 RGBA8 frames on stdin straight into VideoToolbox H.264 + QC
@@ -280,6 +281,18 @@ node render-frames.mjs | studio pipe \
   --width 1920 --height 1080 --fps 60 \
   --encoder videotoolbox --qc \
   -o render.mp4
+
+# Stream linear HDR RGBA16F + signed CoC frames through optical DoF, halation, and film shoulder
+node render-hdr.mjs | studio pipe \
+  --width 1920 --height 1080 --fps 30 \
+  --pixel-format rgba16f --dof --tone film --halation 0.35 \
+  --expected-frames 120 --encoder videotoolbox --qc \
+  -o hdr.mp4
+
+# Grade a packed rgba16f raw frame file straight to PNG through the warm GPU daemon
+studio pipe --input-raw frame.rgba16f \
+  --width 1920 --height 1080 --pixel-format rgba16f \
+  --dof --tone film -o still.png
 
 # Encode a frame sequence with film finish, transparent Chrome HUD overlay, and audio
 studio pipe --input frames/frame_%04d.png --fps 30 \
@@ -309,9 +322,9 @@ flowchart LR
 - `understudy-build-optics` (`crates/optics`): pure-math camera solver (`full_fill_distance`, `level_pitch`, frustum aim clamping), 35mm-equivalent Circle of Confusion, photo recipes, and `ShotList` timeline evaluation.
 - `understudy-build-chrome` (`crates/chrome`): 2x slice stitching (`stitch_slices`), SVG-to-RGBA synthetic macOS/Safari chrome (`render_browser_chrome`), and 2D device-frame compositing (`render_device_frame`).
 - `understudy-build-stage` (`crates/stage`): the stage format, keyed tracks, the orbit camera, per-frame evaluation (`Stage::frame`), and image, SVG and text rasterization with a shared font database.
-- `understudy-build-lens` (`crates/lens`): headless `wgpu` renderer. Two scene passes, the ray-marched laptop (`LensEngine`) and the raster stage (`StageEngine`), feed one shared post chain: single-pass shared-memory compute mipmaps, half-resolution trig-free optical bokeh DoF, and fused film-finish + BT.709 `YUV420p`/`NV12` compute packer with a 4-slot staging ring.
-- `understudy-build-qc` (`crates/qc`): border screen-fill checks, luminance contrast checks, contact sheets, and single-decode `ffmpeg` `signalstats`/`tblend` video verification.
-- `understudy-build-studio` (`crates/cli`): `studio` binary wiring all six crates together.
+- `understudy-build-lens` (`crates/lens`): headless `wgpu` renderer. Three scene producers (the ray-marched laptop `LensEngine`, the raster + custom WGSL shader stage `StageEngine`, and the external frame pipe `PipeEngine`) feed one shared post chain with lazy pipeline compilation: single-pass shared-memory compute mipmaps, half-resolution trig-free optical bokeh DoF, and fused film-finish + BT.709 `YUV420p`/`NV12` compute packing with a 4-slot staging ring.
+- `understudy-build-qc` (`crates/qc`): border screen-fill checks, luminance contrast checks, parallel contact sheets, and single-decode `ffmpeg` `signalstats`/`tblend` video verification.
+- `understudy-build-studio` (`crates/cli`): `studio` binary wiring all six crates together with a transparent per-binary warm GPU + Node 24 daemon on Unix (`studio daemon status|stop`).
 
 ## Shot list contract
 
@@ -339,6 +352,7 @@ Constraints and defaults:
 
 - Direct GPU `YUV420p`/`NV12` packing activates whenever `width >= 32`, `height >= 32`, `width % 8 == 0`, and `height % 2 == 0`; other dimensions fall back to `RGBA8` readback + `rgb24` pipe.
 - Radiance `.hdr` environments wider than `1024 px` are power-of-two box-downsampled on load (`HdriImage::load_max_width`) with an exact `lod_bias` so mipmapped reflections match full resolution at 16x lower upload cost.
+- On Unix, `studio` transparently auto-spawns a per-binary warm daemon that keeps the GPU device, dependency-stamped `StageEngine`/`PipeEngine` caches, and a Node 24 authoring worker hot across commands (bringing warm interactive operations to 4–37 ms). Inspect or stop it with `studio daemon status|stop`, tune idle exit with `STUDIO_DAEMON_IDLE_SEC` (default `120`), or bypass it with `STUDIO_NO_DAEMON=1`. See [performance](docs/performance.md).
 - `studio render` spawns `ffmpeg`, decodes images, and initializes `wgpu` concurrently.
 
 ## Use as Rust libraries

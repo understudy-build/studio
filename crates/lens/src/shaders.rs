@@ -11,6 +11,37 @@ struct PipeVs { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 }
 ";
 
+pub(crate) const STAGE_SHADER_VS_WGSL: &str = "
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  let xy = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+  return VsOut(vec4<f32>(xy.x * 2.0 - 1.0, 1.0 - xy.y * 2.0, 0.0, 1.0), xy);
+}
+";
+
+pub(crate) const STAGE_SHADER_UNPACK_WGSL: &str = "
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  let xy = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+  return VsOut(vec4<f32>(xy.x * 2.0 - 1.0, 1.0 - xy.y * 2.0, 0.0, 1.0), xy);
+}
+@group(0) @binding(0) var shader_tex: texture_2d<f32>;
+struct UnpackOut {
+  @location(0) color: vec4<f32>,
+  @location(1) coc: vec4<f32>,
+};
+@fragment fn fs_main(in: VsOut) -> UnpackOut {
+  let s = textureLoad(shader_tex, vec2<i32>(in.pos.xy), 0);
+  return UnpackOut(vec4<f32>(s.rgb, 1.0), vec4<f32>(s.a, 0.0, 0.0, 1.0));
+}
+";
+
 pub(crate) const OVERLAY_PREMULT_WGSL: &str = "
 struct OverlayVs { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs_main(@builtin(vertex_index) vid: u32) -> OverlayVs {

@@ -7,6 +7,7 @@ use image::RgbaImage;
 use understudy_build_stage::{Assets, Frame, Paint, Side, SpritePaint, Stage};
 
 use crate::post::{Finish, FrameInfo, PostChain};
+use crate::shader_pass::CustomShader;
 use crate::{
     GpuContext, LensError, MipGenerator, MipTexture, YuvFormat, make_simple_pipeline, samp_entry,
     shaders, tex_entry, uniform_entry,
@@ -176,10 +177,7 @@ impl StageImageUpdater<'_> {
 }
 
 #[derive(Debug)]
-pub struct StageEngine {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    post: PostChain,
+struct StageRaster {
     mip_gen: MipGenerator,
     textures: Vec<MipTexture>,
     surface_pipeline: wgpu::RenderPipeline,
@@ -199,6 +197,17 @@ pub struct StageEngine {
     coc_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     overlay_view: wgpu::TextureView,
+}
+
+#[derive(Debug)]
+pub struct StageEngine {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    post: PostChain,
+    /// `None` for pure-shader stages with no surfaces or overlays, skipping 4 raster pipelines
+    /// and 45+ `MiB` of unused render targets.
+    raster: Option<StageRaster>,
+    shader: Option<CustomShader>,
     background: [f32; 3],
     size: [f32; 2],
     scratch: Scratch,
@@ -232,6 +241,29 @@ impl StageEngine {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+
+        let custom_shader = assets
+            .shader
+            .as_ref()
+            .map(|prepared| {
+                CustomShader::new(&device, prepared, (w, h), !stage.surfaces.is_empty())
+            })
+            .transpose()?;
+
+        if custom_shader.is_some() && stage.surfaces.is_empty() && assets.max_sprites() == 0 {
+            let post = PostChain::new(&device, &lin_sampler, w, h, finish, None);
+            return Ok(Self {
+                device,
+                queue,
+                post,
+                raster: None,
+                shader: custom_shader,
+                background: stage.background.linear(),
+                size: [w as f32, h as f32],
+                scratch: Scratch::default(),
+            });
+        }
+
         // Surfaces are often seen at grazing angles (pages lying on a floor).
         let surface_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("stage-surface-aniso"),
@@ -538,23 +570,26 @@ impl StageEngine {
             device,
             queue,
             post,
-            mip_gen,
-            textures,
-            surface_pipeline,
-            sprite_pipeline,
-            pack_pipeline,
-            view_ubuf,
-            view_bg,
-            quads,
-            sprites,
-            binding_bgs,
-            image_bgs,
-            blank_bg,
-            pack_bg,
-            color_view,
-            coc_view,
-            depth_view,
-            overlay_view,
+            raster: Some(StageRaster {
+                mip_gen,
+                textures,
+                surface_pipeline,
+                sprite_pipeline,
+                pack_pipeline,
+                view_ubuf,
+                view_bg,
+                quads,
+                sprites,
+                binding_bgs,
+                image_bgs,
+                blank_bg,
+                pack_bg,
+                color_view,
+                coc_view,
+                depth_view,
+                overlay_view,
+            }),
+            shader: custom_shader,
             background: stage.background.linear(),
             size: [w as f32, h as f32],
             scratch: Scratch::default(),
@@ -573,7 +608,11 @@ impl StageEngine {
 
     #[must_use]
     pub fn image_dimensions(&self, index: usize) -> Option<(u32, u32)> {
-        self.textures.get(index).map(MipTexture::dimensions)
+        self.raster
+            .as_ref()?
+            .textures
+            .get(index)
+            .map(MipTexture::dimensions)
     }
 
     /// Uploads packed RGBA8 pixels (`w * h * 4` bytes) into texture slot `index` and schedules
@@ -585,8 +624,9 @@ impl StageEngine {
     /// match the slot's dimensions.
     pub fn update_image_rgba(&mut self, index: usize, rgba: &[u8]) -> Result<(), LensError> {
         let tex = self
-            .textures
-            .get_mut(index)
+            .raster
+            .as_mut()
+            .and_then(|r| r.textures.get_mut(index))
             .ok_or_else(|| LensError::TextureUpdate(format!("image index {index} out of range")))?;
         tex.write_rgba(&self.queue, rgba)
     }
@@ -598,23 +638,11 @@ impl StageEngine {
     /// Returns [`LensError::TextureUpdate`] if `index` is out of range.
     pub fn update_image(&mut self, index: usize, img: &RgbaImage) -> Result<(), LensError> {
         let tex = self
-            .textures
-            .get_mut(index)
+            .raster
+            .as_mut()
+            .and_then(|r| r.textures.get_mut(index))
             .ok_or_else(|| LensError::TextureUpdate(format!("image index {index} out of range")))?;
         tex.write_image(&self.queue, img)
-    }
-
-    fn write_uniforms(&self, frame: &Frame, scratch: &mut Scratch) -> FrameInfo {
-        write_stage_uniforms(
-            &self.queue,
-            &self.view_ubuf,
-            &self.quads,
-            &self.sprites,
-            self.background,
-            self.size,
-            frame,
-            scratch,
-        )
     }
 
     /// Renders one frame and returns packed `width * height * 4` RGBA8 bytes.
@@ -623,35 +651,61 @@ impl StageEngine {
     ///
     /// Returns [`LensError::Readback`] if GPU staging buffer readback fails.
     pub fn render_rgba(&mut self, frame: &Frame) -> Result<Vec<u8>, LensError> {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let info = self.write_uniforms(frame, &mut scratch);
-        self.scratch = scratch;
         let device = &self.device;
         let queue = &self.queue;
-        let mip_gen = &self.mip_gen;
-        let textures = &mut self.textures;
+        let shader = &mut self.shader;
+        let Some(raster) = &mut self.raster else {
+            let info = FrameInfo {
+                frame_index: frame.index,
+                depth_of_field: depth_of_field(frame),
+            };
+            return self.post.render_rgba(device, queue, info, |enc, target| {
+                if let Some(custom) = shader.as_mut() {
+                    custom.prepare_frame(device, queue, frame, enc);
+                    custom.encode_fragment(enc, target);
+                }
+            });
+        };
+
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let info = write_stage_uniforms(
+            queue,
+            &raster.view_ubuf,
+            &raster.quads,
+            &raster.sprites,
+            self.background,
+            self.size,
+            frame,
+            &mut scratch,
+        );
+        self.scratch = scratch;
+        let mip_gen = &raster.mip_gen;
+        let textures = &mut raster.textures;
         let pass_ctx = StagePassRefs {
-            surface_pipeline: &self.surface_pipeline,
-            sprite_pipeline: &self.sprite_pipeline,
-            pack_pipeline: &self.pack_pipeline,
-            view_bg: &self.view_bg,
-            quads: &self.quads,
-            sprites: &self.sprites,
-            binding_bgs: &self.binding_bgs,
-            image_bgs: &self.image_bgs,
-            blank_bg: &self.blank_bg,
-            pack_bg: &self.pack_bg,
-            color_view: &self.color_view,
-            coc_view: &self.coc_view,
-            depth_view: &self.depth_view,
-            overlay_view: &self.overlay_view,
+            surface_pipeline: &raster.surface_pipeline,
+            sprite_pipeline: &raster.sprite_pipeline,
+            pack_pipeline: &raster.pack_pipeline,
+            view_bg: &raster.view_bg,
+            quads: &raster.quads,
+            sprites: &raster.sprites,
+            binding_bgs: &raster.binding_bgs,
+            image_bgs: &raster.image_bgs,
+            blank_bg: &raster.blank_bg,
+            pack_bg: &raster.pack_bg,
+            color_view: &raster.color_view,
+            coc_view: &raster.coc_view,
+            depth_view: &raster.depth_view,
+            overlay_view: &raster.overlay_view,
             background: self.background,
         };
         self.post.render_rgba(device, queue, info, |enc, target| {
             for tex in textures.iter_mut() {
                 tex.regenerate_if_dirty(device, enc, mip_gen);
             }
-            pass_ctx.encode_surfaces(frame, enc, target);
+            if let Some(custom) = shader.as_mut() {
+                custom.prepare_frame(device, queue, frame, enc);
+            }
+            pass_ctx.encode_surfaces(frame, shader.as_ref(), enc, target);
             pass_ctx.encode_overlay(frame, enc);
         })
     }
@@ -699,6 +753,10 @@ impl StageEngine {
     ///
     /// Returns [`LensError`] if dimensions are incompatible with GPU YUV packing, `prepare` or
     /// `on_frame` fails, or readback fails.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles both pure-shader and rasterized multi-surface streaming with disjoint borrows"
+    )]
     pub fn render_stream_yuv_with<T, I, P, F>(
         &mut self,
         items: I,
@@ -711,31 +769,60 @@ impl StageEngine {
         P: FnMut(&mut StageImageUpdater<'_>, &T) -> Result<Frame, LensError>,
         F: FnMut(u32, &[u8]) -> Result<(), LensError>,
     {
-        let mut scratch = std::mem::take(&mut self.scratch);
         let device = &self.device;
         let queue = &self.queue;
-        let mip_gen = &self.mip_gen;
-        let textures = &mut self.textures;
-        let view_ubuf = &self.view_ubuf;
-        let quads = &self.quads;
-        let sprites = &self.sprites;
+        let shader = &mut self.shader;
+        let Some(raster) = &mut self.raster else {
+            let mut empty_textures: [MipTexture; 0] = [];
+            return self.post.render_stream_yuv(
+                device,
+                queue,
+                items,
+                format,
+                |item, enc, target| {
+                    let frame = {
+                        let mut updater = StageImageUpdater {
+                            queue,
+                            textures: &mut empty_textures,
+                        };
+                        prepare(&mut updater, item)?
+                    };
+                    if let Some(custom) = shader.as_mut() {
+                        custom.prepare_frame(device, queue, &frame, enc);
+                        custom.encode_fragment(enc, target);
+                    }
+                    Ok(FrameInfo {
+                        frame_index: frame.index,
+                        depth_of_field: depth_of_field(&frame),
+                    })
+                },
+                on_frame,
+            );
+        };
+
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mip_gen = &raster.mip_gen;
+        let textures = &mut raster.textures;
+        let view_ubuf = &raster.view_ubuf;
+        let quads = &raster.quads;
+        let sprites = &raster.sprites;
         let background = self.background;
         let size = self.size;
         let pass_ctx = StagePassRefs {
-            surface_pipeline: &self.surface_pipeline,
-            sprite_pipeline: &self.sprite_pipeline,
-            pack_pipeline: &self.pack_pipeline,
-            view_bg: &self.view_bg,
+            surface_pipeline: &raster.surface_pipeline,
+            sprite_pipeline: &raster.sprite_pipeline,
+            pack_pipeline: &raster.pack_pipeline,
+            view_bg: &raster.view_bg,
             quads,
             sprites,
-            binding_bgs: &self.binding_bgs,
-            image_bgs: &self.image_bgs,
-            blank_bg: &self.blank_bg,
-            pack_bg: &self.pack_bg,
-            color_view: &self.color_view,
-            coc_view: &self.coc_view,
-            depth_view: &self.depth_view,
-            overlay_view: &self.overlay_view,
+            binding_bgs: &raster.binding_bgs,
+            image_bgs: &raster.image_bgs,
+            blank_bg: &raster.blank_bg,
+            pack_bg: &raster.pack_bg,
+            color_view: &raster.color_view,
+            coc_view: &raster.coc_view,
+            depth_view: &raster.depth_view,
+            overlay_view: &raster.overlay_view,
             background,
         };
         // The targets survive submissions. A held card can keep its pixels while a cursor
@@ -766,11 +853,16 @@ impl StageEngine {
                     &frame,
                     &mut scratch,
                 );
-                if previous
-                    .as_ref()
-                    .is_none_or(|last| last.view != frame.view || last.quads != frame.quads)
+                let has_shader = shader.is_some();
+                if let Some(custom) = shader.as_mut() {
+                    custom.prepare_frame(device, queue, &frame, enc);
+                }
+                if has_shader
+                    || previous
+                        .as_ref()
+                        .is_none_or(|last| last.view != frame.view || last.quads != frame.quads)
                 {
-                    pass_ctx.encode_surfaces(&frame, enc, target);
+                    pass_ctx.encode_surfaces(&frame, shader.as_ref(), enc, target);
                 }
                 if previous
                     .as_ref()
@@ -814,6 +906,7 @@ impl StagePassRefs<'_> {
     fn encode_surfaces(
         &self,
         frame: &Frame,
+        shader: Option<&CustomShader>,
         enc: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
     ) {
@@ -822,23 +915,39 @@ impl StagePassRefs<'_> {
         // Without defocus the finish ignores alpha, so draw straight into its input.
         let blur = depth_of_field(frame);
         let color = if blur { self.color_view } else { target };
-        let mut coc = attachment(
-            self.coc_view,
-            wgpu::Color {
-                r: far_coc,
-                ..wgpu::Color::BLACK
-            },
-        );
-        if !blur {
-            coc.ops.store = wgpu::StoreOp::Discard;
+
+        if let Some(custom) = shader {
+            if frame.quads.is_empty() {
+                custom.encode_fragment(enc, target);
+                return;
+            }
+            custom.encode_backdrop(enc, color, self.coc_view, blur);
         }
+
+        let color_att = if shader.is_some() {
+            load_attachment(color, true)
+        } else {
+            attachment(color, wgpu::Color { r, g, b, a: 1.0 })
+        };
+        let coc_att = if shader.is_some() {
+            load_attachment(self.coc_view, blur)
+        } else {
+            let mut coc = attachment(
+                self.coc_view,
+                wgpu::Color {
+                    r: far_coc,
+                    ..wgpu::Color::BLACK
+                },
+            );
+            if !blur {
+                coc.ops.store = wgpu::StoreOp::Discard;
+            }
+            coc
+        };
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stage-pass"),
-                color_attachments: &[
-                    Some(attachment(color, wgpu::Color { r, g, b, a: 1.0 })),
-                    Some(coc),
-                ],
+                color_attachments: &[Some(color_att), Some(coc_att)],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: self.depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -920,6 +1029,25 @@ const fn attachment(
         ops: wgpu::Operations {
             load: wgpu::LoadOp::Clear(clear),
             store: wgpu::StoreOp::Store,
+        },
+    }
+}
+
+const fn load_attachment(
+    view: &wgpu::TextureView,
+    store: bool,
+) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Load,
+            store: if store {
+                wgpu::StoreOp::Store
+            } else {
+                wgpu::StoreOp::Discard
+            },
         },
     }
 }
@@ -1312,5 +1440,239 @@ mod tests {
             saw_accent,
             "expected orange click ripple pixels around (160, 90)"
         );
+    }
+
+    #[test]
+    fn renders_custom_wgsl_shader_with_camera_params_dof_and_surface_compositing() {
+        let dir = std::env::temp_dir().join(format!("studio-wgsl-frag-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sky.wgsl"),
+            "
+struct Studio {
+  position: vec4<f32>,
+  right: vec4<f32>,
+  up: vec4<f32>,
+  forward: vec4<f32>,
+  dof: vec4<f32>,
+  timing: vec4<f32>,
+  pool: vec4<f32>,
+  params: array<vec4<f32>, 16>,
+};
+@group(0) @binding(0) var<uniform> studio: Studio;
+
+@fragment fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+  // Draw a bright vertical bar on the left side controlled by param[0].x and a signed CoC in param[0].y.
+  let bar = select(0.0, 1.0, uv.x > 0.15 && uv.x < 0.25 && uv.y > 0.25 && uv.y < 0.75);
+  let red = studio.params[0].x * bar;
+  let blue = select(0.05, 0.5, studio.position.z > 0.0);
+  let coc = studio.params[0].y;
+  return vec4<f32>(red, 0.0, blue, coc);
+}
+",
+        )
+        .unwrap();
+
+        let stage: Stage = serde_json::from_str(
+            r##"{
+                "width": 160, "height": 96, "fps": 10, "duration_sec": 0.3,
+                "background": "#000000",
+                "camera": { "target": [0, 0, 0], "distance": 10, "elevation_deg": 0, "aperture": 0.02 },
+                "shader": {
+                    "src": "sky.wgsl",
+                    "params": [[0.2, 0.9, 0.9], [0.0, 0.0, 12.0]]
+                },
+                "surfaces": [{ "name": "card", "size": [3, 2], "position": [2.2, 0, 0], "color": "#00ff00" }],
+                "overlay": [{ "type": "rect", "color": "#ffffff", "rect": [0, 0, 10, 10] }]
+            }"##,
+        )
+        .unwrap();
+        stage.validate().unwrap();
+        let assets = stage.prepare(&dir, 1.0).unwrap();
+        let finish = Finish {
+            grain_strength: 0.0,
+            halation: 0.0,
+            vignette: 0.0,
+            tone: Tone::Neutral,
+        };
+        let mut engine =
+            StageEngine::new(GpuContext::new().unwrap(), &stage, &assets, finish).unwrap();
+
+        let img0 = engine.render_image(&stage.frame(0, &assets)).unwrap();
+        let img1 = engine.render_image(&stage.frame(1, &assets)).unwrap();
+        let img2 = engine.render_image(&stage.frame(2, &assets)).unwrap();
+
+        // Param 0 drives shader red intensity across frames 0 -> 1.
+        assert!(
+            img1.get_pixel(32, 48)[0] > img0.get_pixel(32, 48)[0] + 60,
+            "animated shader param should brighten bar: f0={:?} f1={:?}",
+            img0.get_pixel(32, 48).0,
+            img1.get_pixel(32, 48).0,
+        );
+        // Camera position uniform is visible to the shader (blue backdrop).
+        assert!(
+            img1.get_pixel(10, 48)[2] > 140,
+            "shader should read camera position uniform: {:?}",
+            img1.get_pixel(10, 48).0,
+        );
+        // Surface quad composites on top of the custom shader pass on the right side.
+        assert!(
+            img1.get_pixel(115, 48)[1] > 220,
+            "green stage surface should composite above shader: {:?}",
+            img1.get_pixel(115, 48).0,
+        );
+        // Overlay draws above both shader and surface.
+        assert!(
+            img1.get_pixel(4, 4)[0] > 240 && img1.get_pixel(4, 4)[1] > 240,
+            "overlay should composite above shader and surfaces: {:?}",
+            img1.get_pixel(4, 4).0,
+        );
+        // Signed CoC in shader alpha blurs the bar outward into x=20 on frame 2.
+        assert!(
+            img2.get_pixel(20, 48)[0] > img1.get_pixel(20, 48)[0] + 20,
+            "shader alpha CoC should drive optical DoF blur: sharp={:?} blur={:?}",
+            img1.get_pixel(20, 48).0,
+            img2.get_pixel(20, 48).0,
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn steps_stateful_compute_shader_deterministically_for_stream_and_random_access() {
+        let dir = std::env::temp_dir().join(format!("studio-wgsl-comp-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sim.wgsl"),
+            "
+struct Studio {
+  position: vec4<f32>,
+  right: vec4<f32>,
+  up: vec4<f32>,
+  forward: vec4<f32>,
+  dof: vec4<f32>,
+  timing: vec4<f32>,
+  pool: vec4<f32>,
+  params: array<vec4<f32>, 16>,
+};
+@group(0) @binding(0) var<uniform> studio: Studio;
+@group(0) @binding(1) var<storage, read_write> state: array<f32>;
+@group(0) @binding(2) var<storage, read> state_in: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_main() {
+  state[0] = state[0] + studio.timing.y;
+}
+
+@fragment fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+  let acc = clamp(state_in[0], 0.0, 1.0);
+  return vec4<f32>(acc, 0.0, uv.x * 0.0, 0.0);
+}
+",
+        )
+        .unwrap();
+
+        // 10 fps -> dt = 0.1s; warmup 2 frames + 2 substeps/frame ->
+        // frame 0 has 3*0.1 = 0.3, frame 3 has 6*0.1 = 0.6.
+        let stage: Stage = serde_json::from_str(
+            r##"{
+                "width": 160, "height": 96, "fps": 10, "duration_sec": 0.4,
+                "background": "#000000",
+                "camera": { "target": [0, 0, 0], "distance": 10, "elevation_deg": 0 },
+                "shader": {
+                    "src": "sim.wgsl",
+                    "compute": {
+                        "workgroups": [1, 1, 1],
+                        "state_floats": 16,
+                        "substeps": 2,
+                        "warmup_frames": 2
+                    }
+                },
+                "surfaces": []
+            }"##,
+        )
+        .unwrap();
+        stage.validate().unwrap();
+        let assets = stage.prepare(&dir, 1.0).unwrap();
+        let finish = Finish {
+            grain_strength: 0.0,
+            halation: 0.0,
+            vignette: 0.0,
+            tone: Tone::Neutral,
+        };
+        let mut engine =
+            StageEngine::new(GpuContext::new().unwrap(), &stage, &assets, finish).unwrap();
+
+        // Sequential stepping: 0, 1, 2, 3
+        let seq0 = engine.render_image(&stage.frame(0, &assets)).unwrap();
+        let _seq1 = engine.render_image(&stage.frame(1, &assets)).unwrap();
+        let _seq2 = engine.render_image(&stage.frame(2, &assets)).unwrap();
+        let seq3 = engine.render_image(&stage.frame(3, &assets)).unwrap();
+
+        // Random-access backward jump back to frame 3 must reset, warmup, catch up, and match!
+        let rand3 = engine.render_image(&stage.frame(3, &assets)).unwrap();
+        let r0 = seq0.get_pixel(80, 48)[0];
+        let r3 = seq3.get_pixel(80, 48)[0];
+        let rr3 = rand3.get_pixel(80, 48)[0];
+        assert!(
+            r3 > r0 + 30,
+            "stateful compute should accumulate across frames: f0={r0} f3={r3}"
+        );
+        assert!(
+            r3.abs_diff(rr3) <= 1,
+            "random-access catch-up must match sequential stream: seq={r3} rand={rr3}"
+        );
+
+        // Streaming YUV also steps sequentially without skipping frames when shader is active.
+        let mut yuv_frames = Vec::new();
+        let frames: Vec<_> = (0..4).map(|i| stage.frame(i, &assets)).collect();
+        engine
+            .render_stream_yuv(frames, YuvFormat::Nv12, |_, bytes| {
+                yuv_frames.push(bytes.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(yuv_frames.len(), 4);
+        assert_ne!(
+            yuv_frames[0], yuv_frames[3],
+            "streamed stateful shader frames must advance"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn rejects_invalid_wgsl_shader_with_typed_error() {
+        let dir = std::env::temp_dir().join(format!("studio-wgsl-bad-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken.wgsl"), "fn not_valid_wgsl( { ???").unwrap();
+
+        let stage: Stage = serde_json::from_str(
+            r#"{
+                "width": 160, "height": 96, "fps": 10, "duration_sec": 0.1,
+                "camera": { "target": [0, 0, 0], "distance": 10, "elevation_deg": 0 },
+                "shader": { "src": "broken.wgsl" },
+                "surfaces": []
+            }"#,
+        )
+        .unwrap();
+        let assets = stage.prepare(&dir, 1.0).unwrap();
+        let finish = Finish {
+            grain_strength: 0.0,
+            halation: 0.0,
+            vignette: 0.0,
+            tone: Tone::Neutral,
+        };
+        let err = StageEngine::new(GpuContext::new().unwrap(), &stage, &assets, finish)
+            .expect_err("broken WGSL must fail cleanly");
+        assert!(
+            matches!(err, LensError::Shader(_)),
+            "unexpected error: {err}"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
